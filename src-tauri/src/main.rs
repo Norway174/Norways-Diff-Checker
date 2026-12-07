@@ -402,16 +402,26 @@ fn start_update(
         operation.launching = true;
     }
     let _ = app.emit("update-download-progress", json!({"version":expected_version,"phase":"Starting installer","receivedBytes":0,"totalBytes":0,"percent":100}));
-    Command::new(installer)
-        .args(["/UPDATE", "/S"])
+    use base64::Engine as _;
+    let script: Vec<u8> = include_str!("../../installer/update-now.ps1")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    let powershell = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or("Could not locate Windows PowerShell.")?
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .env("NDC_UPDATE_INSTALLER", &installer)
+        .env("NDC_UPDATE_PARENT", std::process::id().to_string())
+        .env("NDC_UPDATE_COMMIT", string(&manifest, "commit"))
         .creation_flags_hidden()
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Could not start the update helper: {e}"))?;
     drop(slot);
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        app.exit(0);
-    });
+    app.exit(0);
     Ok(())
 }
 fn update_on_close(expected_commit: &str) -> Result<(), String> {

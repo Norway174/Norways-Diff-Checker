@@ -27,6 +27,10 @@ $commits = @(git log --reverse --format=%H $range)
 if ($LASTEXITCODE -ne 0 -or $commits.Count -eq 0) { throw 'No commits found for release notes.' }
 
 $lines = [System.Collections.Generic.List[string]]::new()
+if ($AssetVersion -ceq '0.1.8') {
+    $lines.Add('> **Manual update required:** A bug in the previous updater can prevent the update from installing. Close Norways Diff Checker, download **NorwaysDiffChecker-0.1.8-Installer.exe** from this release, and run it to update. Do not use the in-app **Update Now** button for this upgrade.')
+    $lines.Add('')
+}
 $lines.Add("Download **NorwaysDiffChecker-$AssetVersion-Installer.exe** to install, update, repair, or uninstall the app. The installer includes the app and works offline. **NorwaysDiffChecker-$AssetVersion-Portable.zip** contains the standalone app.")
 $lines.Add('')
 $lines.Add('### Commits')

@@ -55,7 +55,7 @@ Comparisons run in the background. When all comparison workers are busy, additio
 
 Download the latest installer or portable app from the [GitHub Releases page](https://github.com/Norway174/Norways-Diff-Checker/releases).
 
-Installed copies check the release GitHub marks as **Latest**. The updater compares the release title with the installed version as exact strings, without interpreting them as numbers. If the strings differ, it offers that release—even if its version looks older. Portable and development copies do not self-update.
+Installed copies check the release GitHub marks as **Latest**. The updater compares the release title with the installed version as exact strings, without interpreting them as numbers. If the strings differ, it offers that release—even if its version looks older. Portable and development copies do not self-update. **Update Now** closes the app, installs silently, and reopens the app after a successful update. If installation fails, Windows displays an error and the updater records details in `cache\updates\last-error.txt` under the app’s data folder.
 
 ## Issues
 

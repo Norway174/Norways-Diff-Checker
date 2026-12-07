@@ -79,7 +79,8 @@ Function .onInit
   ${If} $Action == "update"
     ReadRegStr $2 HKCU "Software\NorwaysDiffChecker" "AppPath"
     ${If} $2 == ""
-      MessageBox MB_ICONSTOP "An installed copy is required for /UPDATE."
+      MessageBox MB_ICONSTOP "An installed copy is required for /UPDATE." /SD IDOK
+      SetErrorLevel 2
       Abort
     ${EndIf}
     ${GetFileName} "$2" $3
@@ -168,7 +169,8 @@ Section "Install" MainSection
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\install.ps1" -InstallDir "$INSTDIR" -SourceDir "$PLUGINSDIR\portable" -ExpectedCommit "${APP_COMMIT}" -SelfInstaller "$EXEPATH"'
   Pop $0
   ${If} $0 != 0
-    MessageBox MB_ICONSTOP "Installation failed. Check the installer details for the file error."
+    MessageBox MB_ICONSTOP "Installation failed. Check the installer details for the file error." /SD IDOK
+    SetErrorLevel 2
     Abort
   ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"

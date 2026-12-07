@@ -5,6 +5,13 @@ param(
     [Parameter(Mandatory)][string]$SelfInstaller
 )
 $ErrorActionPreference = 'Stop'
+trap {
+    if ($env:NDC_UPDATE_ERROR_LOG) {
+        Set-Content -LiteralPath $env:NDC_UPDATE_ERROR_LOG -Value $_.Exception.Message -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    Write-Error -ErrorRecord $_ -ErrorAction Continue
+    exit 1
+}
 if ($ExpectedCommit -notmatch '^[0-9a-fA-F]{40}$') {
     throw 'The installer contains invalid build metadata.'
 }
