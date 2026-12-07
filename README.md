@@ -55,6 +55,8 @@ Comparisons run in the background. When all comparison workers are busy, additio
 
 Download the latest installer or portable app from the [GitHub Releases page](https://github.com/Norway174/Norways-Diff-Checker/releases).
 
+Installed copies check the release GitHub marks as **Latest**. The updater compares the release title with the installed version as exact strings, without interpreting them as numbers. If the strings differ, it offers that release—even if its version looks older. Portable and development copies do not self-update.
+
 ## Issues
 
 Found a bug or have a feature request? Please post it on the [GitHub Issues page](https://github.com/Norway174/Norways-Diff-Checker/issues).

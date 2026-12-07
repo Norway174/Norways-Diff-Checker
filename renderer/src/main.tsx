@@ -993,8 +993,8 @@ function ImageView({ tab, onOption, onFlickerChange, flickerProgressRef, flicker
   const complete = Boolean(tab.result);
   const result = tab.result || (tab.busy && tab.preparedImages?.assetId === tab.jobId ? tab.preparedImages : null);
   const view = tab.options.view;
-  const leftLayer = view === 'split' ? result?.splitLeftData || result?.leftData : result?.displayLeftData || result?.leftData;
-  const rightLayer = view === 'split' ? result?.splitRightData || result?.rightData : result?.displayRightData || result?.rightData;
+  const leftLayer = view === 'split' ? result?.splitLeftData || result?.leftData : result?.leftData;
+  const rightLayer = view === 'split' ? result?.splitRightData || result?.rightData : result?.rightData;
   const showCanvas = Boolean(result) && !(complete && ['details', 'ocr', 'rich-ocr'].includes(view));
   const [decodedLayers, setDecodedLayers] = useState<{ left: string; right: string; images: HTMLImageElement[]; failed: boolean }>();
   useEffect(() => {
