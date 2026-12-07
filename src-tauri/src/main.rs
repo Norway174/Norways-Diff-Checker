@@ -20,13 +20,20 @@ use tauri::{Emitter, Manager, WebviewWindow};
 struct State {
     root: PathBuf,
     settings_lock: Mutex<()>,
-    jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    jobs: Mutex<HashMap<String, ComparisonJob>>,
+    compare_slots: Arc<tokio::sync::Semaphore>,
     drags: Mutex<HashMap<String, (String, Value, bool)>>,
     bootstrap: Mutex<HashMap<String, Value>>,
     primary: Mutex<String>,
-    active_tabs: Mutex<HashMap<String, Value>>,
+    last_focused: Mutex<Option<String>>,
+    open_paths: Mutex<HashMap<String, Vec<Vec<String>>>>,
     scheduled_update: Mutex<Option<String>>,
     update_download: Arc<Mutex<Option<UpdateDownload>>>,
+}
+
+struct ComparisonJob {
+    window: String,
+    cancelled: Arc<AtomicBool>,
 }
 
 struct UpdateDownload {
@@ -432,6 +439,7 @@ fn clean_settings(raw: Value) -> Value {
         "restoreTabs": raw.get("restoreTabs").and_then(Value::as_bool).unwrap_or(true),
         "recentCompareLimit": raw.get("recentCompareLimit").and_then(Value::as_u64).unwrap_or(10).min(50),
         "recentCompares": raw.get("recentCompares").and_then(Value::as_array).cloned().unwrap_or_default(),
+        "fileHistory": raw.get("fileHistory").and_then(Value::as_array).map(|items| items.iter().take(100).cloned().collect::<Vec<_>>()).unwrap_or_default(),
         "tabs": raw.get("tabs").and_then(Value::as_array).cloned().unwrap_or_default(),
     });
     for key in ["lastImageView", "activeTabId"] {
@@ -508,6 +516,167 @@ fn path_input(value: &Value) -> Result<PathBuf, String> {
     }
     Ok(PathBuf::from(path))
 }
+const TEXT_PREVIEW_LIMIT: usize = 8 * 1024 * 1024;
+
+fn read_preview_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Expected a regular text file.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take((TEXT_PREVIEW_LIMIT + 1) as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > TEXT_PREVIEW_LIMIT { return Err("Text preview exceeds 8 MB. You can still compare the file.".into()); }
+    Ok(bytes)
+}
+
+fn preview_text(bytes: &[u8]) -> Result<&str, String> {
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+        .map_err(|_| "The text editor supports UTF-8 files only.")?;
+    if text.contains('\0') { return Err("This file contains binary data and cannot be edited as text.".into()); }
+    Ok(text)
+}
+
+fn save_text_preview(path: &Path, revision: &str, edited: &str) -> Result<(), String> {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SAVE_LOCK.lock().map_err(|_| "Could not acquire the text save lock.")?;
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let original = read_preview_bytes(&path)?;
+    if revision != format!("{:x}", Sha256::digest(&original)) {
+        return Err("The file changed on disk. Reload the preview before saving.".into());
+    }
+    let text = preview_text(&original)?;
+    let lf = |value: &str| value.replace("\r\n", "\n").replace('\r', "\n");
+    let edited = lf(edited);
+    if edited == lf(text) { return Ok(()); }
+    let without_crlf = text.replace("\r\n", "");
+    let crlf = without_crlf.len() != text.len();
+    let cr = without_crlf.contains('\r');
+    let lf_only = without_crlf.contains('\n');
+    if [crlf, cr, lf_only].into_iter().filter(|style| *style).count() > 1 {
+        return Err("This file uses mixed line endings. Edit it in an external editor to preserve them.".into());
+    }
+    let body = if crlf { edited.replace('\n', "\r\n") }
+        else if cr { edited.replace('\n', "\r") }
+        else { edited };
+    let bom: &[u8] = if original.starts_with(b"\xef\xbb\xbf") { b"\xef\xbb\xbf" } else { b"" };
+    if bom.len() + body.len() > TEXT_PREVIEW_LIMIT { return Err("Edited text exceeds 8 MB.".into()); }
+    preview_text(body.as_bytes())?;
+    let permissions = fs::metadata(&path).map_err(|e| e.to_string())?.permissions();
+    if permissions.readonly() { return Err("This file is read-only.".into()); }
+    let temp = path.with_file_name(format!(".ndc-edit-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| e.to_string())?;
+    let written = file.write_all(bom).and_then(|_| file.write_all(body.as_bytes())).and_then(|_| file.sync_all());
+    drop(file);
+    let result = (|| {
+        written.map_err(|e| e.to_string())?;
+        fs::set_permissions(&temp, permissions).map_err(|e| e.to_string())?;
+        if read_preview_bytes(&path)? != original { return Err("The file changed on disk. Reload the preview before saving.".into()); }
+        fs::rename(&temp, &path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
+}
+
+#[cfg(test)]
+mod text_edit_tests {
+    use super::*;
+
+    #[test]
+    fn save_preserves_bom_and_crlf_and_rejects_a_stale_preview() {
+        let path = std::env::temp_dir().join(format!("ndc-text-{}.txt", uuid::Uuid::new_v4()));
+        let original = b"\xef\xbb\xbffirst\r\nsecond\r\n";
+        fs::write(&path, original).unwrap();
+        let revision = format!("{:x}", Sha256::digest(original));
+        let save = save_text_preview(&path, &revision, "first\nchanged\n");
+        let stale = save_text_preview(&path, &revision, "lost update\n");
+        let final_bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        save.unwrap();
+        assert!(stale.unwrap_err().contains("changed on disk"));
+        assert_eq!(final_bytes, b"\xef\xbb\xbffirst\r\nchanged\r\n");
+    }
+}
+
+fn merge_file_history(inputs: &[Value], previous: &[Value]) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    inputs.iter().chain(previous).filter(|input| input["path"].as_str().is_some_and(|path| seen.insert(path)))
+        .take(100).cloned().collect()
+}
+
+fn file_history_paths(settings: &Value) -> impl Iterator<Item = &str> {
+    settings["fileHistory"].as_array().into_iter().flatten().filter_map(|input| input["path"].as_str())
+        .chain(settings["recentCompares"].as_array().into_iter().flatten().flat_map(|pair| {
+            [pair["left"].as_str(), pair["right"].as_str()].into_iter().flatten()
+        }))
+}
+
+fn list_file_history(settings: &Value) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    file_history_paths(settings).filter_map(|path| describe_one(Path::new(path)).ok())
+        .filter(|input| input["path"].as_str().is_some_and(|path| seen.insert(path.to_owned())))
+        .take(100).collect()
+}
+
+fn forget_file_history(settings: &mut Value, path: &str) {
+    let canonical = Path::new(path).canonicalize().ok();
+    // Use the same identity as the displayed row, even for paths saved in older formats.
+    let matches = |stored: &str| stored == path || canonical.as_ref().is_some_and(|target| {
+        Path::new(stored).canonicalize().is_ok_and(|stored| &stored == target)
+    });
+    let mut other_files = Vec::new();
+    if let Some(pairs) = settings["recentCompares"].as_array_mut() {
+        pairs.retain(|pair| {
+            let sides = [pair["left"].as_str(), pair["right"].as_str()];
+            let removed = sides.map(|side| side.is_some_and(matches));
+            if !removed[0] && !removed[1] { return true; }
+            for (side, removed) in sides.into_iter().zip(removed) {
+                if let Some(other) = side.filter(|_| !removed) {
+                    other_files.push(json!({"path": other}));
+                }
+            }
+            false
+        });
+    }
+    if let Some(files) = settings["fileHistory"].as_array_mut() {
+        files.retain(|input| !input["path"].as_str().is_some_and(matches));
+        *files = merge_file_history(files, &other_files);
+    }
+}
+
+#[cfg(test)]
+mod file_history_tests {
+    use super::*;
+
+    #[test]
+    fn reopened_files_move_to_the_front_without_duplicates() {
+        let old = [json!({"path": "a.txt"}), json!({"path": "b.png", "name": "old"})];
+        let opened = [json!({"path": "b.png", "name": "updated"}), json!({"path": "c.xlsx"})];
+        assert_eq!(merge_file_history(&opened, &old), vec![opened[0].clone(), opened[1].clone(), old[0].clone()]);
+    }
+
+    #[test]
+    fn aliases_show_once_and_removal_keeps_the_other_file_from_a_legacy_pair() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let original = repo.join("assets").join(".").join("app-icon.png");
+        let canonical = original.canonicalize().unwrap();
+        let other = repo.join("assets").join("app-icon.ico").canonicalize().unwrap();
+        assert_ne!(original.as_os_str(), canonical.as_os_str());
+        let mut settings = json!({
+            "fileHistory": [{"path": canonical}, {"path": original}],
+            "recentCompares": [{"left": original, "right": other}, {"left": canonical, "right": original}]
+        });
+
+        let before = list_file_history(&settings);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0]["path"], json!(canonical));
+
+        forget_file_history(&mut settings, canonical.to_str().unwrap());
+        let after = list_file_history(&settings);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0]["path"], json!(other));
+    }
+}
+
 fn describe_one(path: &Path) -> Result<Value, String> {
     let absolute = path.canonicalize().map_err(|e| e.to_string())?;
     let stat = fs::metadata(&absolute).map_err(|e| e.to_string())?;
@@ -1086,6 +1255,69 @@ fn set_shell(enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn native_file_call(app: tauri::AppHandle, window: WebviewWindow, action: String, payload: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<State>();
+        match action.as_str() {
+            "startup_requests" => {
+                let paths: Vec<String> = std::env::args().skip(1).filter(|s| Path::new(s).exists()).collect();
+                if paths.is_empty() { Ok(json!([])) } else { Ok(json!([{"paths": paths, "reuseExisting": false}])) }
+            },
+            "take_open_paths" => Ok(json!(state.open_paths.lock().unwrap().remove(window.label()).unwrap_or_default())),
+            "describe" => {
+                let paths = payload.as_array().ok_or("Invalid paths")?;
+                if paths.len() > 100 { return Err("Too many input paths.".into()); }
+                let inputs = paths.iter().map(|p| describe_one(Path::new(p.as_str().ok_or("Invalid path")?))).collect::<Result<Vec<_>, _>>()?;
+                if !inputs.is_empty() {
+                    let _guard = state.settings_lock.lock().unwrap();
+                    let mut settings = get_settings(&state);
+                    settings["fileHistory"] = json!(merge_file_history(&inputs, settings["fileHistory"].as_array().unwrap()));
+                    let _ = save_settings(&state, settings);
+                }
+                Ok(json!(inputs))
+            },
+            "file_history" => Ok(json!(list_file_history(&get_settings(&state)))),
+            "forget_file" => {
+                let path = payload.as_str().ok_or("Invalid file path")?;
+                let _guard = state.settings_lock.lock().unwrap();
+                let mut settings = get_settings(&state);
+                forget_file_history(&mut settings, path);
+                save_settings(&state, settings).map(|_| Value::Null)
+            },
+            "read_text_preview" => {
+                let bytes = read_preview_bytes(&path_input(&payload)?)?;
+                Ok(json!({"text": preview_text(&bytes)?, "revision": format!("{:x}", Sha256::digest(&bytes))}))
+            },
+            "save_text_preview" => {
+                let path = path_input(&payload)?;
+                let text = payload["text"].as_str().ok_or("Missing edited text.")?;
+                save_text_preview(&path, string(&payload, "revision"), text)?;
+                Ok(Value::Null)
+            },
+            "settings_get" => Ok(get_settings(&state)),
+            "settings_set" => {
+                let _guard = state.settings_lock.lock().unwrap();
+                let mut current = get_settings(&state);
+                let patch = payload.as_object().ok_or("Invalid settings update")?;
+                for key in ["restoreTabs","recentCompareLimit","recentCompares","lastImageView","tabs","activeTabId","skippedUpdateVersion"] {
+                    if let Some(value) = patch.get(key) { current[key] = value.clone(); }
+                }
+                save_settings(&state, current)
+            },
+            "release_assets" => {
+                let id = payload.as_str().unwrap_or("");
+                if uuid::Uuid::parse_str(id).is_ok() {
+                    let path = state.root.join("cache/comparison-assets").join(id);
+                    if path.exists() { fs::remove_dir_all(path).map_err(|e| e.to_string())?; }
+                }
+                Ok(Value::Null)
+            },
+            _ => Err("Unknown file operation".into()),
+        }
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn native_call(
     app: tauri::AppHandle,
     window: WebviewWindow,
@@ -1095,32 +1327,6 @@ fn native_call(
 ) -> Result<Value, String> {
     match action.as_str() {
         "bootstrap" => Ok(state.bootstrap.lock().unwrap().remove(window.label()).unwrap_or_else(|| json!({"initialTab": null, "primary": window.label() == *state.primary.lock().unwrap()}))),
-        "startup_requests" => {
-            let paths: Vec<String> = std::env::args().skip(1).filter(|s| Path::new(s).exists()).collect();
-            if paths.is_empty() { Ok(json!([])) } else { Ok(json!([{"paths": paths, "reuseExisting": false}])) }
-        },
-        "describe" => {
-            let paths = payload.as_array().ok_or("Invalid paths")?;
-            if paths.len() > 100 { return Err("Too many input paths.".into()); }
-            paths.iter().map(|p| describe_one(Path::new(p.as_str().ok_or("Invalid path")?))).collect::<Result<Vec<_>, _>>().map(|v| json!(v))
-        },
-        "read_text" => {
-            if let Some(text) = payload.get("text").and_then(Value::as_str) { return Ok(json!(text)); }
-            let path = path_input(&payload)?;
-            if fs::metadata(&path).map_err(|e| e.to_string())?.len() > 512 * 1024 * 1024 { return Err("Text input exceeds 512 MB.".into()); }
-            Ok(json!(String::from_utf8_lossy(&fs::read(path).map_err(|e| e.to_string())?).to_string()))
-        },
-        "preview" => compare::preview(&payload,&state.root),
-        "settings_get" => Ok(get_settings(&state)),
-        "settings_set" => {
-            let _guard = state.settings_lock.lock().unwrap();
-            let mut current = get_settings(&state);
-            let patch = payload.as_object().ok_or("Invalid settings update")?;
-            for key in ["restoreTabs","recentCompareLimit","recentCompares","lastImageView","tabs","activeTabId","skippedUpdateVersion"] {
-                if let Some(value) = patch.get(key) { current[key] = value.clone(); }
-            }
-            save_settings(&state, current)
-        },
         "app_data_path" => Ok(json!(state.root.to_string_lossy())),
         "open_app_data" => {
             Command::new("explorer.exe")
@@ -1149,13 +1355,12 @@ fn native_call(
             }
             Ok(json!({"status":"opened"}))
         },
-        "active_tab" => { state.active_tabs.lock().unwrap().insert(window.label().into(),payload); Ok(Value::Null) },
         "begin_drag" => {
             let token = string(&payload, "token").to_string();
             let tab = payload.get("tab").cloned().ok_or("Missing tab")?;
             let close = payload.get("tabCount").and_then(Value::as_u64) == Some(1);
             state.drags.lock().unwrap().insert(token.clone(), (window.label().into(), tab.clone(), close));
-            let _ = app.emit("tab-drag-state", json!({"id": tab["id"], "title": tab["title"], "type": tab["type"]}));
+            let _ = app.emit("tab-drag-state", json!({"id": tab["id"], "title": tab["title"], "type": tab["type"], "welcome": tab["welcome"]}));
             Ok(json!(token))
         },
         "end_drag" => { state.drags.lock().unwrap().remove(payload.as_str().unwrap_or("")); let _ = app.emit("tab-drag-state", Value::Null); Ok(Value::Null) },
@@ -1188,16 +1393,8 @@ fn native_call(
             }
             Ok(json!(false))
         },
-        "release_assets" => {
-            let id = payload.as_str().unwrap_or("");
-            if uuid::Uuid::parse_str(id).is_ok() {
-                let path = state.root.join("cache/comparison-assets").join(id);
-                if path.exists() { fs::remove_dir_all(path).map_err(|e| e.to_string())?; }
-            }
-            Ok(Value::Null)
-        },
         "cancel_compare" => {
-            if let Some(flag) = state.jobs.lock().unwrap().get(payload.as_str().unwrap_or("")) { flag.store(true, Ordering::Relaxed); }
+            if let Some(flag) = state.jobs.lock().unwrap().get(payload.as_str().unwrap_or("")) { flag.cancelled.store(true, Ordering::Relaxed); }
             Ok(Value::Null)
         },
         _ => Err(format!("Unknown action: {action}")),
@@ -1338,6 +1535,20 @@ async fn delete_optional_async(
 }
 
 #[tauri::command]
+async fn preview_async(state: tauri::State<'_, State>, input: Value, page: Option<usize>, password: Option<String>) -> Result<Value, String> {
+    let root = state.root.clone();
+    tauri::async_runtime::spawn_blocking(move || compare::preview(&input, &root, page, password.as_deref()))
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn probe_input(state: tauri::State<'_, State>, input: Value, mode: String) -> Result<(), String> {
+    let root = state.root.clone();
+    tauri::async_runtime::spawn_blocking(move || compare::probe_input(&input, &mode, &root))
+        .await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn export_async(state: tauri::State<'_, State>, payload: Value) -> Result<Value, String> {
     let root = state.root.clone();
     tauri::async_runtime::spawn_blocking(move || compare::export(&root, &payload))
@@ -1357,49 +1568,88 @@ fn start_compare(
         return Err("Invalid comparison type".into());
     }
     let flag = Arc::new(AtomicBool::new(false));
-    state.jobs.lock().unwrap().insert(id.clone(), flag.clone());
+    {
+        let mut jobs = state.jobs.lock().unwrap();
+        if jobs.contains_key(&id) { return Err("Duplicate comparison ID".into()); }
+        jobs.insert(id.clone(), ComparisonJob { window: window.label().into(), cancelled: flag.clone() });
+    }
+    let slots = state.compare_slots.clone();
     let root = state.root.clone();
-    let id_for_thread = id.clone();
-    std::thread::spawn(move || {
-        let send = |value: Value| {
-            let _ = window.emit("compare-event", json!({"id": id_for_thread, "kind": "progress", "value": value["value"], "phase": value["phase"]}));
-        };
-        let result = compare::run(&request, &root, &flag, send);
-        if result.is_ok()
-            && request["left"]["path"].is_string()
-            && request["right"]["path"].is_string()
-        {
-            let state = window.app_handle().state::<State>();
-            let _guard = state.settings_lock.lock().unwrap();
-            let mut settings = get_settings(&state);
-            let recent = json!({"type":request["type"],"left":request["left"]["path"],"right":request["right"]["path"]});
-            let limit = settings["recentCompareLimit"].as_u64().unwrap_or(10) as usize;
-            let mut entries = vec![recent.clone()];
-            if let Some(previous) = settings["recentCompares"].as_array() {
-                entries.extend(previous.iter().filter(|v| **v != recent).cloned());
-            }
-            entries.truncate(limit);
-            settings["recentCompares"] = json!(entries);
-            let _ = save_settings(&state, settings);
-        }
-        let event = if flag.load(Ordering::Relaxed) {
-            json!({"id": id_for_thread, "kind": "cancelled"})
+    let job_id = id.clone();
+    tauri::async_runtime::spawn(async move {
+        let target = tauri::EventTarget::webview_window(window.label());
+        let emit = |event: Value| { let _ = window.emit_to(target.clone(), "compare-event", event); };
+        emit(json!({"id": job_id, "kind": "progress", "value": 0, "phase": "Queued"}));
+        let permit = slots.acquire_owned().await.expect("comparison semaphore remains open");
+        if flag.load(Ordering::Relaxed) {
+            emit(json!({"id": job_id, "kind": "cancelled"}));
         } else {
-            match result {
-                Ok(result) => json!({"id": id_for_thread, "kind": "result", "result": result}),
-                Err(error) => {
-                    json!({"id": id_for_thread, "kind": "error", "code": if error.contains("LibreOffice is required") { "LIBREOFFICE_REQUIRED" } else if error.contains("PDFium is required") { "PDFIUM_REQUIRED" } else if error.contains("OCR models are required") { "OCR_REQUIRED" } else { "COMPARISON_FAILED" }, "error": error})
+            let worker_window = window.clone();
+            let worker_id = job_id.clone();
+            let worker = tauri::async_runtime::spawn_blocking(move || {
+                let _permit = permit;
+                let window = worker_window;
+                let id_for_thread = worker_id;
+                let emit = |event: Value| { let _ = window.emit_to(target.clone(), "compare-event", event); };
+                let last = std::cell::RefCell::new(Value::Null);
+                let send = |value: Value| {
+                    if !flag.load(Ordering::Relaxed) && *last.borrow() != value {
+                        emit(json!({"id": id_for_thread, "kind": "progress", "value": value["value"], "phase": value["phase"]}));
+                        last.replace(value);
+                    }
+                };
+                let result = compare::run(&request, &root, &flag, send, |images| {
+                    if !flag.load(Ordering::Relaxed) {
+                        emit(json!({"id": id_for_thread, "kind": "image-ready", "images": images}));
+                    }
+                });
+                if result.is_ok() && !flag.load(Ordering::Relaxed)
+                    && request["left"]["path"].is_string()
+                    && request["right"]["path"].is_string()
+                {
+                    let state = window.app_handle().state::<State>();
+                    let _guard = state.settings_lock.lock().unwrap();
+                    let mut settings = get_settings(&state);
+                    let recent = json!({"type":request["type"],"left":request["left"]["path"],"right":request["right"]["path"]});
+                    let limit = settings["recentCompareLimit"].as_u64().unwrap_or(10) as usize;
+                    let mut entries = vec![recent.clone()];
+                    if let Some(previous) = settings["recentCompares"].as_array() {
+                        entries.extend(previous.iter().filter(|v| **v != recent).cloned());
+                    }
+                    entries.truncate(limit);
+                    settings["recentCompares"] = json!(entries);
+                    let _ = save_settings(&state, settings);
                 }
+                let cancelled = flag.load(Ordering::Relaxed);
+                if cancelled || result.is_err() {
+                    let _ = fs::remove_dir_all(root.join("cache/comparison-assets").join(&id_for_thread));
+                }
+                let event = if cancelled {
+                    json!({"id": id_for_thread, "kind": "cancelled"})
+                } else {
+                    match result {
+                        Ok(result) => {
+                            let mut event = json!({"id": id_for_thread, "kind": "result"});
+                            event["result"] = result;
+                            event
+                        }
+                        Err(error) => {
+                            let code = if error.contains("LibreOffice is required") { "LIBREOFFICE_REQUIRED" }
+                                else if error.contains("PDFium is required") { "PDFIUM_REQUIRED" }
+                                else if error.contains("OCR models are required") { "OCR_REQUIRED" }
+                                else { "COMPARISON_FAILED" };
+                            json!({"id": id_for_thread, "kind": "error", "code": code, "error": error})
+                        }
+                    }
+                };
+                emit(event);
+            }).await;
+            if worker.is_err() {
+                let _ = window.emit_to(tauri::EventTarget::webview_window(window.label()), "compare-event",
+                    json!({"id": job_id, "kind": "error", "error": "The comparison worker stopped unexpectedly."}));
             }
-        };
-        let _ = window.emit("compare-event", event);
-        window
-            .app_handle()
-            .state::<State>()
-            .jobs
-            .lock()
-            .unwrap()
-            .remove(&id_for_thread);
+        }
+        window.state::<State>().jobs.lock().unwrap().remove(&job_id);
     });
     Ok(id)
 }
@@ -1455,40 +1705,23 @@ fn main() {
                 Err(_) => missing(),
             }
         })
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let paths: Vec<String> = argv
-                .into_iter()
-                .skip(1)
-                .filter(|s| Path::new(s).exists())
-                .collect();
-            if !paths.is_empty() {
-                let state = app.state::<State>();
-                let target = if paths.len() == 1 {
-                    describe_one(Path::new(&paths[0])).ok().and_then(|input| {
-                        let types = input["types"].as_array()?;
-                        state
-                            .active_tabs
-                            .lock()
-                            .unwrap()
-                            .iter()
-                            .find(|(_, tab)| {
-                                let compatible = types.iter().any(|t| t == &tab["type"]);
-                                compatible && ((tab["left"] == true) != (tab["right"] == true))
-                            })
-                            .map(|(label, _)| label.clone())
-                    })
-                } else {
-                    None
-                };
-                let selected = target.as_deref().unwrap_or("main");
-                if let Some(window) = app.get_webview_window(selected) {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                    let _ = window.emit(
-                        "open-paths",
-                        json!({"paths":paths,"mode":if target.is_some(){"reuse"}else{"new"}}),
-                    );
-                }
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let paths: Vec<String> = argv.into_iter().skip(1)
+                .map(|arg| Path::new(&cwd).join(arg))
+                .filter(|path| path.exists())
+                .map(|path| path.to_string_lossy().into_owned()).collect();
+            if paths.is_empty() { return; }
+            let state = app.state::<State>();
+            let focused = state.last_focused.lock().unwrap().clone();
+            let primary = state.primary.lock().unwrap().clone();
+            if let Some(window) = focused.and_then(|label| app.get_webview_window(&label))
+                .or_else(|| app.get_webview_window(&primary))
+                .or_else(|| app.webview_windows().into_values().next()) {
+                state.open_paths.lock().unwrap().entry(window.label().into()).or_default().push(paths);
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+                let _ = app.emit_to(tauri::EventTarget::webview_window(window.label()), "open-paths-ready", ());
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -1498,15 +1731,20 @@ fn main() {
             root,
             settings_lock: Mutex::new(()),
             jobs: Mutex::new(HashMap::new()),
+            compare_slots: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |count| (count.get() / 2).clamp(1, 2)),
+            )),
             drags: Mutex::new(HashMap::new()),
             bootstrap: Mutex::new(HashMap::new()),
             primary: Mutex::new("main".into()),
-            active_tabs: Mutex::new(HashMap::new()),
+            last_focused: Mutex::new(None),
+            open_paths: Mutex::new(HashMap::new()),
             scheduled_update: Mutex::new(None),
             update_download: Arc::new(Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
             native_call,
+            native_file_call,
             start_compare,
             install_libreoffice_async,
             delete_libreoffice_async,
@@ -1517,15 +1755,21 @@ fn main() {
             cancel_update_download,
             schedule_update_on_close_async,
             cancel_scheduled_update,
-            export_async
+            export_async,
+            preview_async,
+            probe_input
         ])
         .on_window_event(|window, event| {
-            if !matches!(event, tauri::WindowEvent::Destroyed) {
-                return;
-            }
             let app = window.app_handle();
             let state = app.state::<State>();
-            state.active_tabs.lock().unwrap().remove(window.label());
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                *state.last_focused.lock().unwrap() = Some(window.label().into());
+            }
+            if !matches!(event, tauri::WindowEvent::Destroyed) { return; }
+            for job in state.jobs.lock().unwrap().values().filter(|job| job.window == window.label()) {
+                job.cancelled.store(true, Ordering::Relaxed);
+            }
+            state.open_paths.lock().unwrap().remove(window.label());
             let remaining = app
                 .webview_windows()
                 .into_keys()

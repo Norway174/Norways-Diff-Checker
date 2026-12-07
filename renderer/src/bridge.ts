@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { writeText, writeImage } from '@tauri-apps/plugin-clipboard-manager';
 import { Image } from '@tauri-apps/api/image';
@@ -8,7 +9,8 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import type { AppApi, Input, Mode } from './types';
 
 const current = getCurrentWebviewWindow();
-const call = <T>(action: string, payload: unknown = null): Promise<T> => invoke<T>('native_call', { action, payload });
+const fileActions = new Set(['startup_requests', 'take_open_paths', 'describe', 'file_history', 'forget_file', 'read_text_preview', 'save_text_preview', 'settings_get', 'settings_set', 'release_assets']);
+const call = <T>(action: string, payload: unknown = null): Promise<T> => invoke<T>(fileActions.has(action) ? 'native_file_call' : 'native_call', { action, payload });
 const pendingDrags = new Map<string, Promise<unknown>>();
 const afterDragStarted = async <T>(token: string, action: string, payload: unknown = token): Promise<T> => {
   const pending = pendingDrags.get(token);
@@ -16,15 +18,16 @@ const afterDragStarted = async <T>(token: string, action: string, payload: unkno
   pendingDrags.delete(token);
   return call<T>(action, payload);
 };
-const subscribe = <T>(name: string, callback: (payload: T) => void): (() => void) => {
+const subscribe = <T>(name: string, callback: (payload: T) => void, local = false): (() => void) => {
   let disposed = false;
   let stop: (() => void) | undefined;
-  void listen<T>(name, event => callback(event.payload)).then(unlisten => {
+  const register = local ? current.listen<T>(name, event => callback(event.payload)) : listen<T>(name, event => callback(event.payload));
+  void register.then(unlisten => {
     if (disposed) unlisten(); else stop = unlisten;
   });
   return () => { disposed = true; stop?.(); };
 };
-const inputPaths = async (type: Mode): Promise<Input[]> => {
+const inputPaths = async (type?: Mode): Promise<Input[]> => {
   const selection = await open({ multiple: true, directory: type === 'folders' });
   const paths = !selection ? [] : Array.isArray(selection) ? selection : [selection];
   return call<Input[]>('describe', paths);
@@ -41,7 +44,6 @@ const api: AppApi = {
   isWindowMaximized: () => current.isMaximized(),
   closeWindow: () => current.close(),
   takeWindowBootstrap: () => call('bootstrap'),
-  reportActiveTab: activeTab => { void call('active_tab', activeTab); },
   beginTabDrag: (token, tab, tabCount) => { pendingDrags.set(token, call('begin_drag', { token, tab, tabCount })); return token; },
   endTabDrag: token => afterDragStarted(token, 'end_drag'),
   acceptTabDrag: token => afterDragStarted(token, 'accept_drag'),
@@ -56,17 +58,50 @@ const api: AppApi = {
     return () => { disposed = true; stop?.(); };
   },
   onPrimaryWindowChange: callback => subscribe('primary-window', callback),
-  takeDroppedPaths: () => { const result = droppedPaths; droppedPaths = []; return result; },
+  onFileDrag: callback => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (disposed) return;
+      if (payload.type === 'leave') callback({ type: 'leave' });
+      else {
+        const x = payload.position.x / window.devicePixelRatio;
+        if (payload.type === 'over') callback({ type: 'over', x });
+        else callback({ type: payload.type, paths: payload.paths, x });
+      }
+    }).then(unlisten => { if (disposed) unlisten(); else stop = unlisten; })
+      .catch(error => console.error('Unable to listen for file drops:', error));
+    return () => { disposed = true; stop?.(); };
+  },
   describeInputs: paths => call('describe', paths),
+  getFileHistory: () => call('file_history'),
+  forgetFile: path => call('forget_file', path),
   takeStartupOpenRequests: () => call('startup_requests'),
-  onOpenPaths: callback => subscribe<{paths: string[]; mode: 'reuse' | 'new'}>('open-paths', value => callback(value.paths, value.mode)),
+  onOpenPaths: callback => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    let pending = Promise.resolve();
+    const drain = () => {
+      pending = pending.then(async () => {
+        if (disposed) return;
+        const requests = await call<string[][]>('take_open_paths');
+        if (!disposed) for (const paths of requests) await callback(paths);
+      }).catch(error => console.error('Unable to receive Explorer files:', error));
+    };
+    void current.listen('open-paths-ready', drain).then(unlisten => {
+      if (disposed) unlisten(); else { stop = unlisten; drain(); }
+    }).catch(error => console.error('Unable to listen for Explorer files:', error));
+    return () => { disposed = true; stop?.(); };
+  },
   browseInputs: inputPaths,
-  readText: input => call('read_text', input),
-  preview: input => call('preview', input),
+  readTextPreview: path => call('read_text_preview', { path }),
+  saveTextPreview: (path, revision, text) => call('save_text_preview', { path, revision, text }),
+  preview: (input, options) => invoke('preview_async', { input, ...options }),
+  probeInput: (input, type) => invoke('probe_input', { input, mode: type }),
   startCompare: request => invoke<string>('start_compare', { request }),
   cancelCompare: id => call('cancel_compare', id),
   releaseCompareAssets: id => call('release_assets', id),
-  onCompareEvent: callback => subscribe('compare-event', callback),
+  onCompareEvent: callback => subscribe('compare-event', callback, true),
   getSettings: () => call('settings_get'),
   setSettings: patch => call('settings_set', patch),
   getShellContextMenuInstalled: () => call('shell_menu_status'),
@@ -107,13 +142,5 @@ const api: AppApi = {
   exportDocx: request => saveExport('docx', request, 'docx'),
   exportXlsx: request => saveExport('xlsx', request, 'xlsx'),
 };
-
-let droppedPaths: string[] = [];
-void current.onDragDropEvent(event => {
-  if (event.payload.type === 'drop') {
-    droppedPaths = event.payload.paths;
-    window.dispatchEvent(new CustomEvent('tauri-file-drop', { detail: droppedPaths }));
-  }
-});
 
 window.api = api;

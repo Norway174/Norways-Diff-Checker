@@ -2935,6 +2935,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tokio",
  "ureq",
  "uuid",
  "walkdir",

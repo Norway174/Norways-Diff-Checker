@@ -45,20 +45,28 @@ export type Options = {
   compareMetadata: boolean;
   password?: string;
 };
+export type PreparedImages = {
+  assetId: string; leftData: string; rightData: string; width: number; height: number;
+  splitLeftData: string; splitRightData: string; splitLeftWidth: number; splitLeftHeight: number;
+  splitRightWidth: number; splitRightHeight: number;
+};
 export type CompareTab = {
   id: string;
   title: string;
+  welcome?: true;
   type: Mode;
   left: Input | null;
   right: Input | null;
   available: Input[];
   options: Options;
   result: any;
+  preparedImages?: PreparedImages;
   busy: boolean;
   progress: number;
   phase: string;
   jobId?: string;
   needsCompare?: boolean;
+  inputIssues?: Partial<Record<'left' | 'right', string>>;
   error?: string;
   dependencyError?: 'libreoffice' | 'pdfium' | 'ocr';
   scans?: { at: string; count: number; changed: number; options: Partial<Options> }[];
@@ -66,30 +74,37 @@ export type CompareTab = {
 };
 export type RecentCompare = { type: Mode; left: string; right: string };
 export type Preferences = { restoreTabs: boolean; recentCompareLimit: number; recentCompares: RecentCompare[]; lastImageView?: string; tabs?: CompareTab[]; activeTabId?: string; skippedUpdateVersion?: string };
-export type CompareEvent = { id: string; kind: 'progress' | 'result' | 'error' | 'cancelled'; value?: number; phase?: string; result?: any; error?: string; code?: string };
+export type CompareEvent = { id: string; kind: 'progress' | 'image-ready' | 'result' | 'error' | 'cancelled'; value?: number; phase?: string; images?: PreparedImages; result?: any; error?: string; code?: string };
 export type LibreOfficeStatus = { installed: boolean; version: string; downloadBytes: number; installedBytes: number; installedBytesEstimate: number };
 export type DependencyProgress = { phase: string; receivedBytes: number; totalBytes: number; percent: number };
 export type UpdateDownloadProgress = DependencyProgress & { version: string };
 export type OptionalDependency = 'pdfium' | 'ocr';
+export type FileDragEvent =
+  | { type: 'enter' | 'drop'; paths: string[]; x: number }
+  | { type: 'over'; x: number }
+  | { type: 'leave' };
 export type AppApi = {
   minimizeWindow(): Promise<void>; toggleMaximizeWindow(): Promise<boolean>; isWindowMaximized(): Promise<boolean>; closeWindow(): Promise<void>;
   takeWindowBootstrap(): Promise<{ initialTab: CompareTab | null; primary: boolean }>;
-  reportActiveTab(activeTab: { type: Mode; left: boolean; right: boolean } | null): void;
   beginTabDrag(token: string, tab: CompareTab, tabCount: number): string;
   endTabDrag(token: string): Promise<void>;
   acceptTabDrag(token: string): Promise<CompareTab | null>;
   detachTab(token: string, position: { x: number; y: number }): Promise<boolean>;
   onRemoveTransferredTab(callback: (id: string, closeWindow: boolean) => void): () => void;
-  onTabDragState(callback: (preview: Pick<CompareTab, 'id' | 'title' | 'type'> | null) => void): () => void;
+  onTabDragState(callback: (preview: Pick<CompareTab, 'id' | 'title' | 'type' | 'welcome'> | null) => void): () => void;
   onWindowMaximizedChange(callback: (value: boolean) => void): () => void;
   onPrimaryWindowChange(callback: (value: boolean) => void): () => void;
-  takeDroppedPaths(): string[];
+  onFileDrag(callback: (event: FileDragEvent) => void): () => void;
   describeInputs(paths: string[]): Promise<Input[]>;
+  getFileHistory(): Promise<Input[]>;
+  forgetFile(path: string): Promise<void>;
   takeStartupOpenRequests(): Promise<{ paths: string[]; reuseExisting: boolean }[]>;
-  onOpenPaths(callback: (paths: string[], mode: 'reuse' | 'new') => void): () => void;
-  browseInputs(type: Mode): Promise<Input[]>;
-  readText(input: Input): Promise<string>;
-  preview(input: Input): Promise<string | null>;
+  onOpenPaths(callback: (paths: string[]) => Promise<void>): () => void;
+  browseInputs(type?: Mode): Promise<Input[]>;
+  readTextPreview(path: string): Promise<{ text: string; revision: string }>;
+  saveTextPreview(path: string, revision: string, text: string): Promise<void>;
+  preview(input: Pick<Input, 'path'>, options?: { page: number; password?: string }): Promise<string | null>;
+  probeInput(input: Input, type: Mode): Promise<void>;
   startCompare(request: { id: string; type: Mode; left: Input; right: Input; options: Options }): Promise<string>;
   cancelCompare(id: string): Promise<void>;
   releaseCompareAssets(id: string): Promise<void>;

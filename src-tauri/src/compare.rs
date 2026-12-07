@@ -1,6 +1,6 @@
 use base64::Engine;
 use calamine::{open_workbook_auto, Reader};
-use image::{DynamicImage, ImageBuffer, Rgba, RgbaImage};
+use image::{DynamicImage, ImageBuffer, ImageEncoder, Rgba, RgbaImage};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams, TextItem};
 use pdfium_render::prelude::*;
 use regex::Regex;
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -74,87 +74,116 @@ fn normalize(mut text: String, options: &Value) -> String {
     }
     text
 }
-fn text_result(left_text: String, right_text: String, options: &Value) -> Value {
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) { Err("Comparison cancelled.".into()) } else { Ok(()) }
+}
+
+fn text_result(left_text: String, right_text: String, options: &Value, cancelled: &AtomicBool) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let left = normalize(left_text.clone(), options);
     let right = normalize(right_text.clone(), options);
     let precision = field(options, "precision");
-    let diff = if precision == "character" {
-        TextDiff::from_chars(&left, &right)
-    } else if precision == "word" {
-        TextDiff::from_words(&left, &right)
+    let fine = precision == "character" || precision == "word";
+    let mut chunks: Vec<(ChangeTag, String, usize, usize, usize, usize)> = Vec::new();
+    if left == right {
+        if !left.is_empty() { chunks.push((ChangeTag::Equal, left, 1, 1, 0, 0)); }
     } else {
-        TextDiff::from_lines(&left, &right)
-    };
-    let mut chunks: Vec<Value> = Vec::new();
-    let (mut left_line, mut right_line, mut left_offset, mut right_offset) =
-        (1usize, 1usize, 0usize, 0usize);
-    for change in diff.iter_all_changes() {
-        let tag = match change.tag() {
-            ChangeTag::Delete => "removed",
-            ChangeTag::Insert => "added",
-            ChangeTag::Equal => "same",
+        check_cancelled(cancelled)?;
+        let diff = match precision {
+            "character" => TextDiff::from_chars(&left, &right),
+            "word" => TextDiff::from_words(&left, &right),
+            _ => TextDiff::from_lines(&left, &right),
         };
-        let text = change.to_string();
-        let trimmed = text.strip_suffix('\n').unwrap_or(&text);
-        let lines: Vec<&str> = trimmed.split('\n').collect();
-        let advance = if precision == "character" || precision == "word" {
-            text.matches('\n').count()
-        } else {
-            lines.len()
-        };
-        let merge = chunks.last().map(|c| c["type"] == tag).unwrap_or(false);
-        if merge {
-            let chunk = chunks.last_mut().unwrap();
-            let existing = chunk["text"].as_str().unwrap_or("").to_string() + &text;
-            chunk["text"] = json!(existing);
-            let t = existing.strip_suffix('\n').unwrap_or(&existing);
-            chunk["lines"] = json!(t.split('\n').collect::<Vec<_>>());
-        } else {
-            chunks.push(json!({"type": tag, "text": text, "lines": lines, "leftLine": left_line, "rightLine": right_line,
-                "leftOffset": left_offset, "rightOffset": right_offset}));
-        }
-        if tag != "added" {
-            left_line += advance;
-            left_offset += text.len();
-        }
-        if tag != "removed" {
-            right_line += advance;
-            right_offset += text.len();
-        }
-    }
-    for i in 0..chunks.len() {
-        if chunks[i]["type"] == "removed"
-            && i + 1 < chunks.len()
-            && chunks[i + 1]["type"] == "added"
-        {
-            let a = chunks[i]["text"].as_str().unwrap_or("").to_string();
-            let b = chunks[i + 1]["text"].as_str().unwrap_or("").to_string();
-            let character_diff = TextDiff::from_chars(&a, &b);
-            let mut removed = Vec::new();
-            let mut added = Vec::new();
-            for change in character_diff.iter_all_changes() {
-                let piece = change.to_string();
-                if change.tag() != ChangeTag::Insert {
-                    removed
-                        .push(json!({"text": piece, "changed": change.tag() == ChangeTag::Delete}));
-                }
-                if change.tag() != ChangeTag::Delete {
-                    added
-                        .push(json!({"text": piece, "changed": change.tag() == ChangeTag::Insert}));
-                }
+        let (mut left_line, mut right_line, mut left_offset, mut right_offset) = (1, 1, 0, 0);
+        for (index, change) in diff.iter_all_changes().enumerate() {
+            if index % 1024 == 0 { check_cancelled(cancelled)?; }
+            let tag = change.tag();
+            let text = change.value();
+            let advance = if fine { text.matches('\n').count() } else {
+                text.strip_suffix('\n').unwrap_or(text).split('\n').count()
+            };
+            if let Some(previous) = chunks.last_mut().filter(|chunk| chunk.0 == tag) {
+                previous.1.push_str(text);
+            } else {
+                chunks.push((tag, text.to_owned(), left_line, right_line, left_offset, right_offset));
             }
-            chunks[i]["characterChanges"] = json!(removed);
-            chunks[i + 1]["characterChanges"] = json!(added);
+            let units = if text.is_ascii() { text.len() } else { text.encode_utf16().count() };
+            if tag != ChangeTag::Insert { left_line += advance; left_offset += units; }
+            if tag != ChangeTag::Delete { right_line += advance; right_offset += units; }
         }
     }
-    let count = chunks.iter().filter(|c| c["type"] != "same").count();
-    json!({"leftText": left_text, "rightText": right_text, "chunks": chunks, "count": count})
+    let mut count = 0;
+    let mut output = Vec::with_capacity(chunks.len());
+    let mut pending_highlights = None;
+    for (index, (tag, text, left_line, right_line, left_offset, right_offset)) in chunks.iter().enumerate() {
+        check_cancelled(cancelled)?;
+        let kind = match tag { ChangeTag::Equal => "same", ChangeTag::Delete => "removed", ChangeTag::Insert => "added" };
+        count += usize::from(*tag != ChangeTag::Equal);
+        let mut chunk = json!({"type": kind, "text": text, "lines": text.strip_suffix('\n').unwrap_or(text).split('\n').collect::<Vec<_>>(),
+            "leftLine": left_line, "rightLine": right_line, "leftOffset": left_offset, "rightOffset": right_offset});
+        if let Some(highlights) = pending_highlights.take() { chunk["characterChanges"] = highlights; }
+        if *tag == ChangeTag::Delete {
+            // Very large replacements still appear in full, without expensive inline highlighting.
+            if let Some((ChangeTag::Insert, next, ..)) = chunks.get(index + 1).filter(|next| text.len() + next.1.len() <= 8192) {
+                let diff = TextDiff::from_chars(text, next);
+                let mut removed = Vec::new();
+                let mut added = Vec::new();
+                for change in diff.iter_all_changes() {
+                    let piece = change.value();
+                    if change.tag() != ChangeTag::Insert { append_highlight(&mut removed, piece, change.tag() == ChangeTag::Delete); }
+                    if change.tag() != ChangeTag::Delete { append_highlight(&mut added, piece, change.tag() == ChangeTag::Insert); }
+                }
+                let as_json = |pieces: Vec<(String, bool)>| json!(pieces.into_iter().map(|(piece, changed)| json!({"text":piece, "changed":changed})).collect::<Vec<_>>());
+                chunk["characterChanges"] = as_json(removed);
+                pending_highlights = Some(as_json(added));
+            }
+        }
+        output.push(chunk);
+    }
+    Ok(json!({"leftText": left_text, "rightText": right_text, "chunks": output, "count": count}))
 }
-fn hash_file(path: &Path) -> Result<String, String> {
+
+fn append_highlight(pieces: &mut Vec<(String, bool)>, text: &str, changed: bool) {
+    if let Some(last) = pieces.last_mut().filter(|last| last.1 == changed) { last.0.push_str(text); }
+    else { pieces.push((text.to_owned(), changed)); }
+}
+#[cfg(test)]
+mod text_performance_tests {
+    use super::*;
+
+    #[test]
+    fn text_chunks_preserve_merge_offsets_and_trailing_text() {
+        let result = text_result("🙂\nbefore".into(), "🙂\nafter".into(), &json!({}), &AtomicBool::new(false)).unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["chunks"][1]["leftOffset"], 3);
+        assert_eq!(result["chunks"][1]["text"], "before");
+        let segments = result["chunks"][1]["characterChanges"].as_array().unwrap();
+        let highlighted = segments.iter().filter_map(|segment| segment["text"].as_str()).collect::<String>();
+        assert_eq!(highlighted, "before");
+    }
+
+    #[test]
+    fn large_changes_keep_the_full_diff_without_inline_spans() {
+        let original = "a".repeat(9_000);
+        let changed = "b".repeat(9_000);
+        let result = text_result(original.clone(), changed.clone(), &json!({}), &AtomicBool::new(false)).unwrap();
+        assert_eq!(result["chunks"][0]["text"], original);
+        assert_eq!(result["chunks"][1]["text"], changed);
+        assert!(result["chunks"][0].get("characterChanges").is_none());
+    }
+
+    #[test]
+    fn cancelled_text_comparison_returns_no_result() {
+        assert!(text_result("left".into(), "right".into(), &json!({}), &AtomicBool::new(true)).is_err());
+    }
+}
+
+fn hash_file(path: &Path, cancelled: &AtomicBool) -> Result<String, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
+        check_cancelled(cancelled)?;
         let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -277,8 +306,8 @@ fn folder_result(
         let mut right_entry = b.cloned().unwrap_or(Value::Null);
         if let (Some(a), Some(b)) = (a, b) {
             if a["directory"] == false && b["directory"] == false && a["size"] == b["size"] {
-                let ah = hash_file(Path::new(field(a, "path")))?;
-                let bh = hash_file(Path::new(field(b, "path")))?;
+                let ah = hash_file(Path::new(field(a, "path")), cancelled)?;
+                let bh = hash_file(Path::new(field(b, "path")), cancelled)?;
                 left_entry["hash"] = json!(ah);
                 right_entry["hash"] = json!(bh);
                 if ah != bh {
@@ -319,7 +348,12 @@ fn save_asset(root: &Path, id: &str, name: &str, image: &RgbaImage) -> Result<St
     }
     let dir = root.join("cache/comparison-assets").join(id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::write(dir.join(name), encode_png(image)?).map_err(|e| e.to_string())?;
+    let file = File::create(dir.join(name)).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    image::codecs::png::PngEncoder::new(&mut writer)
+        .write_image(image.as_raw(), image.width(), image.height(), image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
     Ok(format!("http://ndc-asset.localhost/{id}/{name}"))
 }
 fn load_image(path: &Path) -> Result<DynamicImage, String> {
@@ -334,7 +368,11 @@ fn load_image(path: &Path) -> Result<DynamicImage, String> {
             .ok_or("Invalid decoded HEIC dimensions")?;
         Ok(DynamicImage::ImageRgba8(image))
     } else {
-        image::open(path).map_err(|e| e.to_string())
+        image::ImageReader::open(path)
+            .and_then(|reader| reader.with_guessed_format())
+            .map_err(|e| e.to_string())?
+            .decode()
+            .map_err(|e| e.to_string())
     }
 }
 fn pdfium(root: &Path) -> Result<Pdfium, String> {
@@ -587,21 +625,102 @@ fn exif_details(path: &Path) -> Value {
     }
     Value::Object(map)
 }
-pub fn preview(input: &Value, _root: &Path) -> Result<Value, String> {
-    let path = input_path(input)?;
-    if path
-        .extension()
-        .and_then(|x| x.to_str())
-        .unwrap_or("")
-        .eq_ignore_ascii_case("pdf")
-    {
-        return Ok(Value::Null);
+pub fn probe_input(input: &Value, mode: &str, root: &Path) -> Result<(), String> {
+    if mode == "text" {
+        return read_input(input).map(|_| ());
     }
+    let path = input_path(input)?;
+    match mode {
+        "folders" if path.is_dir() => Ok(()),
+        "folders" => Err("Expected a folder.".into()),
+        "images" => load_image(&path).map(|_| ()),
+        "excel" => read_spreadsheet(&path, "").map(|_| ()),
+        "documents" => document_text(root, &path, "left", &Value::Null).map(|_| ()),
+        _ => Err("Unknown comparison mode.".into()),
+    }
+}
+
+#[cfg(test)]
+mod input_probe_tests {
+    use super::*;
+
+    #[test]
+    fn aligned_preview_is_published_before_analysis_and_reused_in_results() {
+        let root = std::env::temp_dir().join(format!("ndc-preview-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let left = root.join("original.png");
+        let right = root.join("changed.png");
+        RgbaImage::from_pixel(5, 3, Rgba([12, 34, 56, 255])).save(&left).unwrap();
+        RgbaImage::from_pixel(2, 4, Rgba([65, 43, 21, 255])).save(&right).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let request = json!({"id": id, "type": "images", "left": {"path": left}, "right": {"path": right},
+            "options": {"offsetX": -3, "offsetY": 2, "scale": 150}});
+        let preview = std::cell::RefCell::new(None);
+        let available_during_analysis = std::cell::Cell::new(false);
+        let result = run(&request, &root, &AtomicBool::new(false), |progress| {
+            if progress["phase"] == "Comparing pixels" { available_during_analysis.set(preview.borrow().is_some()); }
+        }, |images| { preview.replace(Some(images.clone())); });
+        let canvas = image::open(root.join("cache/comparison-assets").join(&id).join("right.png"))
+            .map(|image| (image.width(), image.height()));
+        fs::remove_dir_all(root).unwrap();
+        assert!(available_during_analysis.get());
+        assert_eq!(canvas.unwrap(), (8, 8));
+        let result = result.unwrap();
+        let preview = preview.into_inner().unwrap();
+        assert_eq!(preview["splitRightWidth"], 3);
+        assert_eq!(preview["splitRightHeight"], 6);
+        for (key, value) in preview.as_object().unwrap() { assert_eq!(&result[key], value, "{key}"); }
+    }
+
+    #[test]
+    fn workspace_preview_is_larger_than_history_thumbnail() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let input = json!({"path": root.join("assets").join("app-icon.png")});
+        let dimensions = |page| {
+            let preview = preview(&input, root, page, None).unwrap();
+            let (_, data) = preview.as_str().unwrap().split_once(',').unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+            let decoded = image::load_from_memory(&bytes).unwrap();
+            (decoded.width(), decoded.height())
+        };
+        let thumbnail = dimensions(None);
+        let workspace = dimensions(Some(1));
+        assert!(workspace.0 > thumbnail.0 && workspace.1 > thumbnail.1);
+        assert!(workspace.0 <= 960 && workspace.1 <= 960);
+    }
+
+    #[test]
+    fn image_probe_checks_file_contents_even_with_an_unrecognized_extension() {
+        let root = std::env::temp_dir();
+        let path = root.join(format!("{}.bin", uuid::Uuid::new_v4()));
+        fs::write(&path, include_bytes!("../../assets/app-icon.png")).unwrap();
+        let input = json!({"path": path});
+        let image = probe_input(&input, "images", &root);
+        let folder = probe_input(&input, "folders", &root);
+        fs::remove_file(&path).unwrap();
+        assert!(image.is_ok(), "{image:?}");
+        assert!(folder.is_err(), "{folder:?}");
+    }
+}
+
+pub fn preview(input: &Value, root: &Path, page: Option<usize>, password: Option<&str>) -> Result<Value, String> {
+    let path = input_path(input)?;
     if fs::metadata(&path).map_err(|e| e.to_string())?.len() > 256 * 1024 * 1024 {
         return Err("Image preview exceeds 256 MB.".into());
     }
-    let image = load_image(&path)?;
-    let thumb = image.thumbnail(1800, 1800).to_rgba8();
+    let is_pdf = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    let image = if is_pdf {
+        let Some(page) = page else { return Ok(Value::Null); };
+        DynamicImage::ImageRgba8(render_pdf_page(root, &path, page, password)?)
+    } else {
+        load_image(&path)?
+    };
+    let size = if page.is_some() { 960 } else { 128 };
+    let thumb = if image.width() > size || image.height() > size {
+        image.thumbnail(size, size).to_rgba8()
+    } else {
+        image.into_rgba8()
+    };
     Ok(json!(data_url(&encode_png(&thumb)?)))
 }
 fn image_result(
@@ -609,6 +728,7 @@ fn image_result(
     root: &Path,
     cancelled: &AtomicBool,
     progress: &impl Fn(Value),
+    image_ready: &impl Fn(&Value),
 ) -> Result<Value, String> {
     progress(json!({"value": 10, "phase": "Decoding images"}));
     let left_path = input_path(&request["left"])?;
@@ -686,6 +806,17 @@ fn image_result(
     let mut right = left.clone();
     image::imageops::overlay(&mut left, &left_source, left_x.into(), left_y.into());
     image::imageops::overlay(&mut right, &right_source, right_x.into(), right_y.into());
+    progress(json!({"value": 40, "phase": "Preparing image preview"}));
+    let asset_id = field(request, "id");
+    let left_data = save_asset(root, asset_id, "left.png", &left)?;
+    let right_data = save_asset(root, asset_id, "right.png", &right)?;
+    let source_left = save_asset(root, asset_id, "source-left.png", &left_source)?;
+    let source_right = save_asset(root, asset_id, "source-right.png", &right_source)?;
+    let mut prepared = json!({"assetId":asset_id,"leftData":left_data,"rightData":right_data,
+        "splitLeftData":source_left,"splitRightData":source_right,"splitLeftWidth":left_source.width(),"splitLeftHeight":left_source.height(),
+        "splitRightWidth":right_source.width(),"splitRightHeight":right_source.height(),"width":width,"height":height});
+    check_cancelled(cancelled)?;
+    image_ready(&prepared);
     progress(json!({"value": 50, "phase": "Comparing pixels"}));
     let threshold = number(options, "threshold", 24.0).clamp(0.0, 255.0) as i16;
     let mut diff = ImageBuffer::from_pixel(width, height, Rgba([0, 0, 0, 0]));
@@ -828,11 +959,6 @@ fn image_result(
             &DynamicImage::ImageRgba8(r).thumbnail(96, 64).to_rgba8()
         )?));
     }
-    let asset_id = field(request, "id");
-    let left_data = save_asset(root, asset_id, "left.png", &left)?;
-    let right_data = save_asset(root, asset_id, "right.png", &right)?;
-    let source_left = save_asset(root, asset_id, "source-left.png", &left_source)?;
-    let source_right = save_asset(root, asset_id, "source-right.png", &right_source)?;
     let diff_data = save_asset(root, asset_id, "diff.png", &diff)?;
     let subtract_data = save_asset(root, asset_id, "subtract.png", &subtract)?;
     let stat_left = fs::metadata(&left_path).map_err(|e| e.to_string())?;
@@ -847,16 +973,16 @@ fn image_result(
     };
     let left_exif = exif_details(&left_path);
     let right_exif = exif_details(&right_path);
-    Ok(
-        json!({"assetId":asset_id,"leftData":left_data,"rightData":right_data,"displayLeftData":null,"displayRightData":null,
-        "splitLeftData":source_left,"splitRightData":source_right,"splitLeftWidth":left_source.width(),"splitLeftHeight":left_source.height(),
-        "splitRightWidth":right_source.width(),"splitRightHeight":right_source.height(),"diffData":diff_data,"subtractData":subtract_data,
-        "width":width,"height":height,"changed":changed,"count":regions.len(),"alignment":{"offsetX":offset_x,"offsetY":offset_y,"automatic":{"x":automatic.0,"y":automatic.1}},
+    let metrics = json!({"diffData":diff_data,"subtractData":subtract_data,
+        "changed":changed,"count":regions.len(),"alignment":{"offsetX":offset_x,"offsetY":offset_y,"automatic":{"x":automatic.0,"y":automatic.1}},
         "bounds": if changed>0 {json!({"x":bounds.0,"y":bounds.1,"width":bounds.2-bounds.0+1,"height":bounds.3-bounds.1+1})} else {Value::Null},
         "regions":regions,"leftExif":left_exif,"rightExif":right_exif,"leftOcr":left_ocr,"rightOcr":right_ocr,"leftOcrWords":left_words,"rightOcrWords":right_words,
         "leftDetails":{"width":left_source.width(),"height":left_source.height(),"bytes":stat_left.len(),"exif":left_exif},
-        "rightDetails":{"width":right_source.width(),"height":right_source.height(),"bytes":stat_right.len(),"exif":right_exif}}),
-    )
+        "rightDetails":{"width":right_source.width(),"height":right_source.height(),"bytes":stat_right.len(),"exif":right_exif}});
+    if let Value::Object(metrics) = metrics {
+        prepared.as_object_mut().unwrap().extend(metrics);
+    }
+    Ok(prepared)
 }
 
 pub fn run(
@@ -864,31 +990,34 @@ pub fn run(
     root: &Path,
     cancelled: &AtomicBool,
     progress: impl Fn(Value),
+    image_ready: impl Fn(&Value),
 ) -> Result<Value, String> {
+    check_cancelled(cancelled)?;
     let result = match field(request, "type") {
         "text" => {
             progress(json!({"value":15,"phase":"Reading text"}));
             let left = read_input(&request["left"])?;
             let right = read_input(&request["right"])?;
             progress(json!({"value":70,"phase":"Finding changes"}));
-            text_result(left, right, &request["options"])
+            text_result(left, right, &request["options"], cancelled)?
         }
         "folders" => folder_result(request, cancelled, &progress)?,
-        "images" => image_result(request, root, cancelled, &progress)?,
-        "excel" => excel_result(request, &progress)?,
-        "documents" => document_result(request, root, &progress)?,
+        "images" => image_result(request, root, cancelled, &progress, &image_ready)?,
+        "excel" => excel_result(request, cancelled, &progress)?,
+        "documents" => document_result(request, root, cancelled, &progress)?,
         _ => return Err("Unknown comparison mode".into()),
     };
     progress(json!({"value":100,"phase":"Complete"}));
     Ok(result)
 }
 
-fn excel_result(request: &Value, progress: &impl Fn(Value)) -> Result<Value, String> {
+fn excel_result(request: &Value, cancelled: &AtomicBool, progress: &impl Fn(Value)) -> Result<Value, String> {
     progress(json!({"value":10,"phase":"Reading spreadsheets"}));
     let (left_sheets, left_name, mut left_rows, left_cols) = read_spreadsheet(
         &input_path(&request["left"])?,
         field(&request["options"], "leftSheet"),
     )?;
+    check_cancelled(cancelled)?;
     let (right_sheets, right_name, mut right_rows, right_cols) = read_spreadsheet(
         &input_path(&request["right"])?,
         field(&request["options"], "rightSheet"),
@@ -1023,6 +1152,7 @@ fn excel_result(request: &Value, progress: &impl Fn(Value)) -> Result<Value, Str
     let max_cols = column_positions.len();
     let mut changed = Vec::new();
     for row in 0..max_rows {
+        check_cancelled(cancelled)?;
         for col in 0..max_cols {
             let a = left_rows.get(row).and_then(|r| r.get(col));
             let b = right_rows.get(row).and_then(|r| r.get(col));
@@ -1274,6 +1404,9 @@ fn document_text(root: &Path, path: &Path, side: &str, options: &Value) -> Resul
         names.retain(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"));
         names.sort();
     }
+    if names.is_empty() {
+        return Err("No Word document or presentation slides were found.".into());
+    }
     let mut text = String::new();
     for name in names {
         let mut file = zip.by_name(&name).map_err(|e| e.to_string())?;
@@ -1340,19 +1473,22 @@ fn document_text(root: &Path, path: &Path, side: &str, options: &Value) -> Resul
 fn document_result(
     request: &Value,
     root: &Path,
+    cancelled: &AtomicBool,
     progress: &impl Fn(Value),
 ) -> Result<Value, String> {
     progress(json!({"value":10,"phase":"Extracting documents"}));
     let left_path = input_path(&request["left"])?;
     let right_path = input_path(&request["right"])?;
     let left = document_text(root, &left_path, "left", &request["options"])?;
+    check_cancelled(cancelled)?;
     let right = document_text(root, &right_path, "right", &request["options"])?;
     progress(json!({"value":75,"phase":"Finding document changes"}));
-    let mut result = text_result(left, right, &request["options"]);
+    let mut result = text_result(left, right, &request["options"], cancelled)?;
     result["leftName"] = request["left"]["name"].clone();
     result["rightName"] = request["right"]["name"].clone();
     let left_structure =
         document_structure(root, &left_path, request["options"]["password"].as_str())?;
+    check_cancelled(cancelled)?;
     let right_structure =
         document_structure(root, &right_path, request["options"]["password"].as_str())?;
     let mut structural_changes = Vec::new();
