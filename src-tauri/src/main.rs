@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod compare;
+mod inputs;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ use tauri::{Emitter, Manager, WebviewWindow};
 
 struct State {
     root: PathBuf,
+    clipboard_dir: Mutex<Option<inputs::SnapshotDir>>,
     settings_lock: Mutex<()>,
     jobs: Mutex<HashMap<String, ComparisonJob>>,
     compare_slots: Arc<tokio::sync::Semaphore>,
@@ -727,7 +729,7 @@ fn describe_one(path: &Path) -> Result<Value, String> {
         types.push("text");
     }
     Ok(
-        json!({"id": uuid::Uuid::new_v4().to_string(), "name": absolute.file_name().unwrap_or_default().to_string_lossy(),
+        json!({"id": uuid::Uuid::new_v4().to_string(), "name": absolute.file_name().unwrap_or(absolute.as_os_str()).to_string_lossy(),
         "path": absolute.to_string_lossy(), "size": stat.len(), "types": types}),
     )
 }
@@ -1281,14 +1283,23 @@ async fn native_file_call(app: tauri::AppHandle, window: WebviewWindow, action: 
         let state = app.state::<State>();
         match action.as_str() {
             "startup_requests" => {
-                let paths: Vec<String> = std::env::args().skip(1).filter(|s| Path::new(s).exists()).collect();
+                let paths: Vec<String> = inputs::arguments(std::env::args(), Path::new(""));
                 if paths.is_empty() { Ok(json!([])) } else { Ok(json!([{"paths": paths, "reuseExisting": false}])) }
             },
             "take_open_paths" => Ok(json!(state.open_paths.lock().unwrap().remove(window.label()).unwrap_or_default())),
-            "describe" => {
-                let paths = payload.as_array().ok_or("Invalid paths")?;
+            "describe" | "paste" => {
+                let paths = if action == "paste" {
+                    match inputs::paste(&state.clipboard_dir)? {
+                        inputs::Source::Paths(paths) => paths,
+                        inputs::Source::Inline(input) => return Ok(json!([input])),
+                    }
+                } else {
+                    serde_json::from_value::<Vec<PathBuf>>(payload).map_err(|_| "Invalid paths")?
+                };
                 if paths.len() > 100 { return Err("Too many input paths.".into()); }
-                let inputs = paths.iter().map(|p| describe_one(Path::new(p.as_str().ok_or("Invalid path")?))).collect::<Result<Vec<_>, _>>()?;
+                let inputs = paths.iter().map(|path| describe_one(path)
+                    .map_err(|error| format!("Unable to open {}. {error}", path.display())))
+                    .collect::<Result<Vec<_>, _>>()?;
                 if !inputs.is_empty() {
                     let _guard = state.settings_lock.lock().unwrap();
                     let mut settings = get_settings(&state);
@@ -1627,6 +1638,8 @@ fn start_compare(
                 if result.is_ok() && !flag.load(Ordering::Relaxed)
                     && request["left"]["path"].is_string()
                     && request["right"]["path"].is_string()
+                    && request["left"]["temporary"] != true
+                    && request["right"]["temporary"] != true
                 {
                     let state = window.app_handle().state::<State>();
                     let _guard = state.settings_lock.lock().unwrap();
@@ -1727,10 +1740,7 @@ fn main() {
             }
         })
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-            let paths: Vec<String> = argv.into_iter().skip(1)
-                .map(|arg| Path::new(&cwd).join(arg))
-                .filter(|path| path.exists())
-                .map(|path| path.to_string_lossy().into_owned()).collect();
+            let paths: Vec<String> = inputs::arguments(argv, Path::new(&cwd));
             if paths.is_empty() { return; }
             let state = app.state::<State>();
             let focused = state.last_focused.lock().unwrap().clone();
@@ -1750,6 +1760,7 @@ fn main() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .manage(State {
             root,
+            clipboard_dir: Mutex::new(None),
             settings_lock: Mutex::new(()),
             jobs: Mutex::new(HashMap::new()),
             compare_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -1796,6 +1807,7 @@ fn main() {
                 .into_keys()
                 .any(|label| label != window.label());
             if !remaining {
+                state.clipboard_dir.lock().unwrap().take();
                 if let Some(commit) = state.scheduled_update.lock().unwrap().take() {
                     if let Ok(exe) = std::env::current_exe() {
                         let _ = Command::new(exe)

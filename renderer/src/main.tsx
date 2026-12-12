@@ -1,4 +1,5 @@
 import React, { Fragment, startTransition, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import hljs from 'highlight.js/lib/core';
 import javascript from 'highlight.js/lib/languages/javascript';
@@ -10,6 +11,7 @@ import css from 'highlight.js/lib/languages/css';
 import bash from 'highlight.js/lib/languages/bash';
 import sql from 'highlight.js/lib/languages/sql';
 import type { CompareEvent, CompareTab, DependencyProgress, Input, LibreOfficeStatus, Mode, OptionalDependency, Options, Preferences, UpdateDownloadProgress } from './types';
+import { autoCompareType, planInputs, supports, type Side } from './inputs';
 import './bridge';
 import './styles.css';
 declare const __APP_VERSION__: string;
@@ -53,13 +55,13 @@ const newTab = (type: Mode, left: Input | null = null, right: Input | null = nul
   id: crypto.randomUUID(), title: modes.find(mode => mode.id === type)?.label || type, type,
   left, right, available, options: { ...defaults(), ...(type === 'images' ? { view: imageView, ...(imageView === 'slider' ? { opacity: percentageToReveal(50) } : {}) } : {}) }, result: null, busy: false, progress: 0, phase: ''
 });
-const persistentInput = (input: Input | null) => input?.path ? { ...input, text: undefined } : null;
+const persistentInput = (input: Input | null) => input?.path && !input.temporary ? { ...input, text: undefined } : null;
 const persistentOptions = (options: Options): Options => ({ ...options, password: undefined });
 const persistentTab = (tab: CompareTab): CompareTab => ({
   ...tab,
   left: persistentInput(tab.left),
   right: persistentInput(tab.right),
-  available: tab.available.filter(input => input.path).map(input => ({ ...input, text: undefined })),
+  available: tab.available.filter(input => input.path && !input.temporary).map(input => ({ ...input, text: undefined })),
   options: persistentOptions(tab.options),
   scans: tab.scans?.map(scan => ({ ...scan, options: persistentOptions({ ...defaults(), ...scan.options }) })),
   result: null,
@@ -95,20 +97,6 @@ function decidedChunks(chunks: any[], decisions: CompareTab['decisions']) {
     else output.push(...changed.filter(chunk => chunk.type === (decision === 'accept' ? 'added' : 'removed')).map(chunk => ({ ...chunk, type: 'same' })));
   }
   return output;
-}
-function compatible(inputs: Input[], preferred?: Mode): Mode | null {
-  if (preferred && inputs.every(input => input.types.includes(preferred))) return preferred;
-  const order: Mode[] = ['folders','documents','images','excel','text'];
-  if (inputs.length === 2 && inputs.some(input => input.types.includes('images') && !input.types.includes('documents')) && inputs.every(input => input.types.includes('images'))) return 'images';
-  return order.find(type => inputs.every(input => input.types.includes(type))) || null;
-}
-function autoCompareType(inputs: Input[], preferred?: Mode): Mode | null {
-  const plainText = inputs.every(input => input.types.includes('text') && (input.types.length === 1 || /\.txt$/i.test(input.name)));
-  return compatible(inputs, preferred ?? (plainText ? 'text' : undefined));
-}
-function externalTypes(input: Input): Mode[] {
-  const specific = input.types.filter(type => type !== 'text');
-  return specific.length ? specific : ['text'];
 }
 function humanError(error: unknown) { return error instanceof Error ? error.message : String(error); }
 function formatBytes(value: number) {
@@ -387,8 +375,17 @@ function Titlebar({ tabs, active, onSelect, onNew, onClose, onReorder, onReceive
     </div>
   </header>;
 }
+function deleteSelection(event: React.KeyboardEvent, remove: () => void) {
+  // Nested controls (especially a recent-file row inside a slot) own their own keys.
+  if (event.target !== event.currentTarget || event.key !== 'Delete' || event.repeat ||
+      event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  event.preventDefault();
+  event.stopPropagation();
+  remove();
+}
+
 function RemoveRecentFile({ path, name, onRemove }: { path: string; name: string; onRemove: (path: string) => Promise<void> }) {
-  return <button type="button" className="recent-remove" title="Remove from recent files" aria-label={`Remove ${name} from recent files`}
+  return <button type="button" className="recent-remove" tabIndex={-1} title="Remove from recent files" aria-label={`Remove ${name} from recent files`}
     onClick={() => void onRemove(path)}><MaterialIcon name="close" /></button>;
 }
 
@@ -401,7 +398,7 @@ function Welcome({ tab, limit, recent, onRemove, onCreate, onPick, onCheckUpdate
 }) {
   const selectedPaths = new Set([tab.left?.path, tab.right?.path].filter(Boolean));
   return <section className="welcome-page"><div className="welcome-content">
-    <div className="welcome-head"><div><h1>What would you like to compare?</h1><p>Add two files to detect the comparison type automatically, or choose a type below.</p></div>
+    <div className="welcome-head"><div><h1>What would you like to compare?</h1><p>Paste (Ctrl+V), drop or browse for two inputs to compare automatically.</p></div>
       <div className="welcome-actions">
         <button type="button" title="Check for updates" onClick={onCheckUpdates}><MaterialIcon name="update" /><span><small>VERSION</small>{__APP_VERSION__}</span></button>
         <button type="button" title="Open Norway174 on GitHub" onClick={() => void window.api.openExternalUrl('https://github.com/Norway174')}><MaterialIcon name="open_in_new" /><span><small>PROJECT</small>Open GitHub</span></button>
@@ -411,8 +408,10 @@ function Welcome({ tab, limit, recent, onRemove, onCreate, onPick, onCheckUpdate
     <WelcomeTextPreview tab={tab} onSaved={onTextSaved} />
     <div className={'welcome-columns' + (limit ? '' : ' recent-disabled')}>{limit > 0 && <div className="recent"><h2 className="section-title">Recent files</h2>
       {recent.items.length ? <div className="recent-list">{recent.items.map(input => <div className="recent-item" key={input.path || input.id}>
-        <button type="button" className="recent-open" title={input.path} disabled={selectedPaths.has(input.path)} onClick={() => onPick(input)}>
-          <HistoryThumbnail path={input.path} mode={input.types[0]} /><span className="recent-file-name"><strong>{input.name}</strong><small>{input.path}</small></span>
+        <button type="button" className="recent-open" title={input.path} aria-disabled={selectedPaths.has(input.path)}
+          aria-keyshortcuts="Delete" onKeyDown={event => deleteSelection(event, () => { if (input.path) void onRemove(input.path); })}
+          onClick={() => { if (!selectedPaths.has(input.path)) onPick(input); }}>
+          <FileThumbnail path={input.path} mode={input.types[0]} /><span className="recent-file-name"><strong>{input.name}</strong><small>{input.path}</small></span>
           <MaterialIcon name={selectedPaths.has(input.path) ? 'check' : 'add'} className="recent-arrow" />
         </button>
         {input.path && <RemoveRecentFile path={input.path} name={input.name} onRemove={onRemove} />}
@@ -529,23 +528,26 @@ function Settings({ prefs, appDataPath, contextMenuInstalled, contextMenuBusy, i
     <footer className="settings-footer"><span>Changes are saved automatically.</span><button className="primary" onClick={onClose}>Done</button></footer>
   </DraggableDialog>;
 }
-function Pairing({ inputs, type, onChangeType, onCancel, onConfirm }: {
-  inputs: Input[]; type: Mode; onChangeType: (type: Mode) => void; onCancel: () => void; onConfirm: (left: Input, right: Input, others: Input[], type: Mode) => void;
+function Pairing({ inputs, preferred, onCancel, onConfirm }: {
+  inputs: Input[]; preferred?: Mode; onCancel: () => void; onConfirm: (left: Input, right: Input, others: Input[], type: Mode) => void;
 }) {
   const [left, setLeft] = useState(inputs[0]?.id);
   const [right, setRight] = useState(inputs[1]?.id);
+  const [mode, setMode] = useState(preferred);
   const inputLeft = inputs.find(input => input.id === left)!;
   const inputRight = inputs.find(input => input.id === right)!;
+  const pair = [inputLeft, inputRight];
+  const type = autoCompareType(pair, mode);
   return <DraggableDialog title="Pair inputs" eyebrow="NORWAYS DIFF CHECKER" icon="compare_arrows" className="pairing" onClose={onCancel}>
-    <div className="small-caps">PAIR INPUTS</div><h2>Choose two to compare</h2><p>Only two inputs are active in a comparison. The rest stay available for later swaps.</p>
+    <div className="small-caps">PAIR INPUTS</div><h2>Choose two to compare</h2><p>Choose Original and Changed. The comparison type follows the selected pair.</p>
     <div className="pair-row">
       <label>Original<select value={left} onChange={event => { if (event.target.value === right) setRight(left); setLeft(event.target.value); }}>{inputs.map(input => <option key={input.id} value={input.id}>{input.name}</option>)}</select></label>
       <button title="Swap sides" aria-label="Swap sides" onClick={() => { setLeft(right); setRight(left); }}><MaterialIcon name="swap_horiz" /></button>
       <label>Changed<select value={right} onChange={event => { if (event.target.value === left) setLeft(right); setRight(event.target.value); }}>{inputs.map(input => <option key={input.id} value={input.id}>{input.name}</option>)}</select></label>
     </div>
-    <label className="type-select">Compare as<select value={type} onChange={event => onChangeType(event.target.value as Mode)}>{modes.filter(mode => inputs.every(input => input.types.includes(mode.id))).map(mode => <option key={mode.id} value={mode.id}>{mode.label}</option>)}</select></label>
+    {type ? <label className="type-select">Compare as<select value={type} onChange={event => setMode(event.target.value as Mode)}>{modes.filter(mode => pair.every(input => supports(input, mode.id))).map(mode => <option key={mode.id} value={mode.id}>{mode.label}</option>)}</select></label> : <p role="alert">Choose two inputs with a common comparison type.</p>}
     <div className="pair-list">{inputs.map(input => <div key={input.id}><span>{input.name}</span><small>{input.id === left ? 'Original' : input.id === right ? 'Changed' : 'Available'}</small></div>)}</div>
-    <footer><button onClick={onCancel}>Cancel</button><button className="primary" onClick={() => onConfirm(inputLeft, inputRight, inputs.filter(input => input.id !== left && input.id !== right), type)}>Compare</button></footer>
+    <footer><button onClick={onCancel}>Cancel</button><button className="primary" disabled={!type} onClick={() => type && onConfirm(inputLeft, inputRight, inputs.filter(input => input.id !== left && input.id !== right), type)}>Compare</button></footer>
   </DraggableDialog>;
 }
 function ComparisonTitle({ tab, onChangeType, onRename }: {
@@ -588,7 +590,7 @@ function ComparisonTitle({ tab, onChangeType, onRename }: {
     </div>
   </details>;
 }
-function HistoryThumbnail({ path, mode }: { path?: string; mode?: Mode }) {
+function FileThumbnail({ path, mode }: { path?: string; mode?: Mode }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {
@@ -605,9 +607,27 @@ function HistoryThumbnail({ path, mode }: { path?: string; mode?: Mode }) {
   }, [path, mode]);
   return <span ref={ref} className="history-thumbnail">{src ? <img src={src} alt="" /> : <MaterialIcon name={modes.find(entry => entry.id === mode)?.icon || 'draft'} />}</span>;
 }
-function InputSlot({ side, input, recent, type, highlighted, onRefreshHistory, onRemove, onClear, onBrowse, onReplace }: {
+function SlotThumbnail({ input, side }: { input: Input; side: Side }) {
+  const [expanded, setExpanded] = useState(false);
+  const mode = autoCompareType([input]) ?? input.types[0];
+  const thumbnail = <FileThumbnail path={input.path} mode={mode} />;
+  if (mode !== 'images' || !input.path) return <span className="slot-thumbnail">{thumbnail}</span>;
+
+  const label = side === 'left' ? 'Original' : 'Changed';
+  const title = 'Preview ' + label + ' · ' + input.name;
+  return <>
+    <button className="slot-thumbnail" type="button" title={title} aria-label={title} aria-haspopup="dialog"
+      onClick={() => setExpanded(true)}>{thumbnail}</button>
+    {expanded && createPortal(
+      <DraggableDialog title={input.name} eyebrow={label.toUpperCase()} icon="image" className="slot-preview" onClose={() => setExpanded(false)}>
+        <ImagePreview path={input.path} name={input.name} page={1} />
+      </DraggableDialog>, document.body)}
+  </>;
+}
+
+function InputSlot({ side, input, recent, type, highlighted, onRefreshHistory, onRemove, onClear, onBrowse, onPaste, onReplace }: {
   side: 'left' | 'right'; input: Input | null; recent: RecentFiles; type?: Mode; highlighted: boolean;
-  onRefreshHistory: () => void; onRemove: (path: string) => Promise<void>; onClear: () => void; onBrowse: () => void; onReplace: (input: Input) => void;
+  onRefreshHistory: () => void; onRemove: (path: string) => Promise<void>; onClear: () => void; onBrowse: (directory: boolean) => void; onPaste: () => void; onReplace: (input: Input) => void;
 }) {
   const picker = useRef<HTMLDetailsElement>(null);
   const browseButton = useRef<HTMLButtonElement>(null);
@@ -616,23 +636,33 @@ function InputSlot({ side, input, recent, type, highlighted, onRefreshHistory, o
     window.addEventListener('pointerdown', close);
     return () => window.removeEventListener('pointerdown', close);
   }, []);
-  return <div className={'input-slot' + (highlighted ? ' drop-highlight' : '')}>
+  return <div data-side={side} tabIndex={input ? 0 : undefined} role="group"
+    aria-label={side === 'left' ? 'Original' : 'Changed'} aria-keyshortcuts={input ? 'Delete' : undefined}
+    onKeyDown={event => { if (input) deleteSelection(event, onClear); }}
+    className={'input-slot' + (highlighted ? ' input-highlight' : '')}>
+    {input && <SlotThumbnail key={input.id} input={input} side={side} />}
     <div className="slot-header"><span className="small-caps">{side === 'left' ? 'ORIGINAL' : 'CHANGED'}</span>
-      {input && <button type="button" className="slot-clear" title="Clear input"
+      {input && <button type="button" className="slot-clear" tabIndex={-1} title="Clear input"
         aria-label={`Clear ${side === 'left' ? 'Original' : 'Changed'} input`} onClick={() => {
           browseButton.current?.focus();
           onClear();
         }}><MaterialIcon name="close" /></button>}
     </div>
     <div className="slot-name" title={input?.path}>{input ? input.name : (type ? 'Drop ' + ({ text: 'text', images: 'an image', documents: 'a document', excel: 'a spreadsheet', folders: 'a folder' }[type]) + ' here' : 'Drop a file or folder here')}</div>
-    <button type="button" ref={browseButton} onClick={onBrowse}>Browse…</button>
+    <div className="slot-actions">
+      <IconButton name="content_paste" title={side === 'left' ? 'Paste into Original' : 'Paste into Changed'} onClick={onPaste} />
+      {!type && <IconButton name="folder_open" title="Browse folders" onClick={() => onBrowse(true)} />}
+    </div>
+    <button type="button" ref={browseButton} onClick={() => onBrowse(type === 'folders')}>Browse…</button>
     <details ref={picker} className="history-picker" onToggle={event => { if (event.currentTarget.open) onRefreshHistory(); }} onKeyDown={event => { if (event.key === 'Escape' && picker.current?.open) { picker.current.open = false; picker.current.querySelector('summary')?.focus(); event.stopPropagation(); } }}>
       <summary aria-label={'Recent files for ' + (side === 'left' ? 'Original' : 'Changed')}>Recent files</summary>
       <div className="history-list">
-        {recent.items.map(item => <div className="history-row" key={item.path || item.id}><button type="button" className="history-entry" title={item.path || item.name} onClick={() => {
+        {recent.items.map(item => <div className="history-row" key={item.path || item.id}><button type="button" className="history-entry" title={item.path || item.name}
+          aria-keyshortcuts="Delete" onKeyDown={event => deleteSelection(event, () => { if (item.path) void onRemove(item.path); })}
+          onClick={() => {
           if (picker.current) { picker.current.open = false; picker.current.querySelector('summary')?.focus(); }
           onReplace(item);
-        }}><HistoryThumbnail path={item.path} mode={item.types[0]} /><span><strong>{item.name}</strong><small>{item.path?.replace(/^(\\\\\?\\)/, '') || 'Pasted text'}</small></span></button>
+        }}><FileThumbnail path={item.path} mode={item.types[0]} /><span><strong>{item.name}</strong><small>{item.path?.replace(/^(\\\\\?\\)/, '') || 'Pasted text'}</small></span></button>
           {item.path && <RemoveRecentFile path={item.path} name={item.name} onRemove={onRemove} />}
         </div>)}
         {!recent.items.length && <p>{recent.status}</p>}
@@ -790,10 +820,12 @@ function TextFileEditor({ input, label, wrap, merge, onSaved, onScroll, editorRe
 
 function WelcomeTextPreview({ tab, onSaved }: { tab: CompareTab; onSaved: (side: 'left' | 'right', input: Input) => void }) {
   const sides = (['left', 'right'] as const).map(side => ({ side, input: tab[side] }));
-  const textFile = (input: Input | null): input is Input => Boolean(input?.path && autoCompareType([input]) === 'text');
+  const textFile = (input: Input | null): input is Input => Boolean(input && autoCompareType([input]) === 'text');
   if (!sides.some(({ input }) => textFile(input))) return null;
   return <div className="editors welcome-text-preview">{sides.map(({ side, input }) => textFile(input)
-    ? <TextFileEditor key={`${side}:${input.id}`} input={input} wrap label={side === 'left' ? 'Original text' : 'Changed text'} onSaved={() => onSaved(side, input)} />
+    ? input.text !== undefined
+      ? <div className="text-input-pane" key={side}><div className="text-input-head">Pasted text</div><textarea readOnly aria-label="Pasted text preview" value={input.text} /></div>
+      : <TextFileEditor key={`${side}:${input.id}`} input={input} wrap label={side === 'left' ? 'Original text' : 'Changed text'} onSaved={() => onSaved(side, input)} />
     : <div className="text-input-pane" key={side}><div className="text-input-head"><span>{side === 'left' ? 'Original text' : 'Changed text'}</span></div><p className="text-input-error">No text file selected.</p></div>)}</div>;
 }
 
@@ -1389,12 +1421,19 @@ function App() {
   const [contextMenuInstalled, setContextMenuInstalled] = useState<boolean | null>(null);
   const [contextMenuBusy, setContextMenuBusy] = useState(false);
   const [appDataPath, setAppDataPath] = useState('');
-  const [pairing, setPairing] = useState<{ inputs: Input[]; type: Mode; welcomeId?: string } | null>(null);
+  const [pairing, setPairing] = useState<{ inputs: Input[]; preferred?: Mode; reuseId?: string; pasted: boolean } | null>(null);
   const [notice, setNotice] = useState('');
   const [noticeTone, setNoticeTone] = useState<'error' | 'success'>('error');
   const [noticeSequence, setNoticeSequence] = useState(0);
   const [dropTarget, setDropTarget] = useState<'left' | 'right' | 'multiple' | null>(null);
+  const [pastedIds, setPastedIds] = useState<string[]>([]);
+  useEffect(() => {
+    if (!pastedIds.length) return;
+    const timer = window.setTimeout(() => setPastedIds([]), 750);
+    return () => window.clearTimeout(timer);
+  }, [pastedIds]);
   const primaryWindow = useRef(false);
+  const inputQueue = useRef(Promise.resolve());
   const selected = tabs.find(tab => tab.id === activeId);
   const active = selected?.welcome ? null : selected;
   function selectTab(id: string | null) { activeIdRef.current = id; setActiveId(id); }
@@ -1407,16 +1446,7 @@ function App() {
       if (event.type !== 'drop') { setDropTarget(count === 1 ? side : count > 1 ? 'multiple' : null); return; }
       count = 0;
       setDropTarget(null);
-      const target = tabsRef.current.find(tab => tab.id === activeIdRef.current);
-      if (event.paths.length) void window.api.describeInputs(event.paths).then(inputs => {
-        const current = tabsRef.current.find(tab => tab.id === target?.id);
-        if (inputs.length === 1 && current) setInput(current, side, inputs[0]);
-        else if (target && !current) return;
-        else if (inputs.length === 1) {
-          const input = inputs[0];
-          addTab(input.types[0], side === 'left' ? input : null, side === 'right' ? input : null);
-        } else routeInputs(inputs, current?.welcome ? undefined : current?.type, false, current?.welcome ? current.id : undefined);
-      }).catch(error => invalidDrop(humanError(error)));
+      void submit({ paths: event.paths }, side);
     });
   }, []);
   useEffect(() => {
@@ -1440,7 +1470,28 @@ function App() {
   useEffect(() => window.api.onUpdateDownloadProgress(progress => {
     setUpdateDownload(current => current?.version === progress.version && !current.cancelRequested ? { ...current, ...progress, started: true } : current);
   }), []);
-  function invalidDrop(message: string) {
+  useEffect(() => {
+    function paste(event: KeyboardEvent | ClipboardEvent) {
+      if (event.defaultPrevented || document.querySelector('.modal-backdrop')) return;
+      if (event instanceof KeyboardEvent) {
+        const shortcut = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v';
+        if (event.altKey || (!shortcut && !(event.shiftKey && event.key === 'Insert'))) return;
+        if (event.repeat) { event.preventDefault(); return; }
+      }
+      const hovered = document.querySelector<HTMLElement>('.input-slot:hover:not(:has(.history-list:hover))')?.dataset.side;
+      const side = hovered === 'left' || hovered === 'right' ? hovered : undefined;
+      if (!side && event.target instanceof Element && event.target.closest('input, textarea:not([readonly]), select, [contenteditable="true"]')) return;
+      event.preventDefault();
+      void submit('paste', side);
+    }
+    window.addEventListener('keydown', paste);
+    window.addEventListener('paste', paste);
+    return () => {
+      window.removeEventListener('keydown', paste);
+      window.removeEventListener('paste', paste);
+    };
+  }, []);
+  function rejectInputs(message: string) {
     showNotice(message);
     document.body.classList.add('invalid-drop');
     setTimeout(() => document.body.classList.remove('invalid-drop'), 1800);
@@ -1496,8 +1547,7 @@ function App() {
       const requests = bootstrap.primary ? await window.api.takeStartupOpenRequests() : [];
       if (requests.length) {
         for (const request of requests) {
-          try { routeInputs(await window.api.describeInputs(request.paths), undefined, request.reuseExisting ? 'reuse' : 'new'); }
-          catch (error) { showNotice(humanError(error)); }
+          await submit({ paths: request.paths }, undefined, !request.reuseExisting);
         }
       }
       if (!tabsRef.current.length) addWelcomeTab();
@@ -1520,8 +1570,7 @@ function App() {
     const stopOpen = window.api.onOpenPaths(async paths => {
       try {
         await initialized;
-        const current = tabsRef.current.find(tab => tab.id === activeIdRef.current);
-        routeInputs(await window.api.describeInputs(paths), undefined, 'reuse', current?.welcome ? current.id : undefined);
+        await submit({ paths });
       }
       catch (error) { showNotice(humanError(error)); }
     });
@@ -1618,7 +1667,8 @@ function App() {
     if (pending) clearTimeout(pending);
     compareTimers.current.set(tab.id, setTimeout(() => {
       compareTimers.current.delete(tab.id);
-      void run(tab);
+      const current = tabsRef.current.find(item => item.id === tab.id);
+      if (current && current.left === tab.left && current.right === tab.right) void run(current);
     }, 300));
   }
   function clearInput(id: string, side: 'left' | 'right') {
@@ -1647,26 +1697,26 @@ function App() {
       if (!next.welcome && next.left && next.right) schedule(next);
     }
   }
-  function setInput(tab: CompareTab, side: 'left' | 'right', input: Input) {
+  function setInput(tab: CompareTab, side: Side, input: Input, typing = false) {
     if (tab.welcome) {
-      const next = { ...tab, [side]: input, error: undefined };
-      patchTab(tab.id, next);
-      if (next.left && next.right) {
-        const type = autoCompareType([next.left, next.right]);
-        if (type) addTab(type, next.left, next.right, next.available, tab.id);
-        else patchTab(tab.id, { error: 'These inputs have no comparison type in common. Replace an input or select a comparison type.' });
-      }
+      patchTab(tab.id, { [side]: input, error: undefined });
       return;
     }
     if (tab.result?.assetId) void window.api.releaseCompareAssets(tab.result.assetId);
     const old = tab[side];
-    const next = { ...tab, [side]: input, inputIssues: { ...tab.inputIssues, [side]: undefined }, available: [...tab.available.filter(item => item.id !== input.id), ...(old && old.id !== input.id ? [old] : [])], result: null, decisions: undefined, error: undefined, dependencyError: undefined };
-    patchTab(tab.id, next);
-    if (tab.phase === 'Checking inputs' || !input.types.includes(tab.type) || next.inputIssues.left || next.inputIssues.right) {
+    const next = {
+      ...tab, [side]: input, inputIssues: { ...tab.inputIssues, [side]: undefined },
+      available: [...tab.available.filter(item => item.id !== input.id), ...(old?.path && !old.temporary && old.id !== input.id ? [old] : [])],
+      result: null, decisions: undefined, error: undefined, dependencyError: undefined
+    };
+    if (!typing || tab.phase === 'Checking inputs' || next.inputIssues.left || next.inputIssues.right) {
       void validateInputs(next);
       return;
     }
-    if (tab.type === 'text') schedule(next); else void run(next);
+    if (tab.jobId) void window.api.cancelCompare(tab.jobId);
+    const edited = { ...next, jobId: undefined, busy: false, phase: '', progress: 0 };
+    patchTab(tab.id, edited);
+    schedule(edited);
   }
   async function changeType(tab: CompareTab, type: Mode) {
     if (!tab.welcome && tab.type === type) return;
@@ -1728,55 +1778,66 @@ function App() {
     commitTabs([...tabsRef.current, tab]);
     selectTab(tab.id);
   }
-  function addTab(type: Mode, left: Input | null = null, right: Input | null = null, available: Input[] = [], welcomeId?: string) {
+  function openComparison(type: Mode, left: Input | null, right: Input | null, available: Input[], reuseId?: string) {
+    const current = tabsRef.current.find(tab => tab.id === reuseId);
+    if (reuseId && !current) return;
+    if (current && !current.welcome && !current.left && !current.right && current.type === type) {
+      const next = { ...current, left, right, available, error: undefined };
+      patchTab(current.id, next);
+      void validateInputs(next);
+      return;
+    }
     const tab = newTab(type, left, right, available, imageViewOrDefault(prefsRef.current.lastImageView));
-    if (welcomeId) {
-      if (!tabsRef.current.some(item => item.id === welcomeId && item.welcome)) return;
-      tab.id = welcomeId;
-      commitTabs(tabsRef.current.map(item => item.id === welcomeId ? tab : item));
+    if (current && (current.welcome || (!current.left || !current.right))) {
+      if (current.jobId) void window.api.cancelCompare(current.jobId);
+      tab.id = current.id;
+      commitTabs(tabsRef.current.map(item => item.id === tab.id ? tab : item));
     } else {
       commitTabs([...tabsRef.current, tab]);
       selectTab(tab.id);
     }
-    if (left && right) void run(tab);
+    void validateInputs(tab);
   }
-  function routeInputs(inputs: Input[], preferred?: Mode, external: false | 'new' | 'reuse' = false, welcomeId?: string) {
-    if (!inputs.length) return;
-    const current = tabsRef.current.find(tab => tab.id === activeIdRef.current) || null;
-    if (inputs.length === 1) {
-      const item = inputs[0];
-      const welcome = tabsRef.current.find(tab => tab.id === welcomeId && tab.welcome);
-      if (welcome) { setInput(welcome, !welcome.left ? 'left' : 'right', item); return; }
-      if (welcomeId) return;
-      const acceptedTypes = external ? externalTypes(item) : item.types;
-      if (external === 'reuse' && !welcomeId && current && !current.welcome && item.types.includes(current.type)) {
-        setInput(current, !current.left ? 'left' : 'right', item); return;
+  type Source = 'paste' | { paths: string[] } | { directory: boolean } | { recent: Input };
+  async function resolveInputs(source: Source): Promise<Input[]> {
+    if (source === 'paste') return window.api.pasteInputs();
+    if ('recent' in source) {
+      const item = source.recent;
+      return item.path && !item.temporary ? window.api.describeInputs([item.path]) : [item];
+    }
+    const paths = 'paths' in source ? source.paths : await window.api.browsePaths(source.directory);
+    return paths.length ? window.api.describeInputs(paths) : [];
+  }
+  function submit(source: Source, side?: Side, fresh = false) {
+    const targetId = fresh ? null : activeIdRef.current;
+    // Read the clipboard immediately, but apply requests in gesture order.
+    const resolved = resolveInputs(source).then(inputs => ({ inputs }), error => ({ error }));
+    inputQueue.current = inputQueue.current.then(async () => {
+      const result = await resolved;
+      if ('error' in result) throw result.error;
+      const { inputs } = result;
+      if (!inputs.length) return;
+      const current = tabsRef.current.find(tab => tab.id === targetId);
+      if (targetId && !current) return;
+      const plan = planInputs(inputs, current, side);
+      switch (plan.kind) {
+        case 'incompatible':
+          rejectInputs('These inputs have no comparison type in common. Choose matching files or two folders.');
+          return;
+        case 'place':
+          if (current) setInput(current, plan.side, inputs[0]);
+          break;
+        case 'pair':
+          setPairing({ inputs, pasted: source === 'paste', preferred: plan.preferred, reuseId: plan.reuse ? targetId ?? undefined : undefined });
+          break;
+        case 'open':
+          openComparison(plan.type, plan.left, plan.right, [], plan.reuse ? targetId ?? undefined : undefined);
       }
-      addTab(preferred && acceptedTypes.includes(preferred) ? preferred : acceptedTypes[0], item, null, [], welcomeId);
-      return;
-    }
-    const type = welcomeId || external ? autoCompareType(inputs, preferred) : compatible(inputs, preferred);
-    if (!type) { invalidDrop('Unable to compare these inputs together: ' + inputs.map(item => item.name).join(', ')); return; }
-    if (inputs.length === 2) addTab(type, inputs[0], inputs[1], [], welcomeId);
-    else setPairing({ inputs, type, welcomeId });
-  }
-  async function replaceFromHistory(tab: CompareTab, side: 'left' | 'right' | undefined, input: Input) {
-    try {
-      const selected = input.path && input.text === undefined ? (await window.api.describeInputs([input.path]))[0] : input;
-      const current = tabsRef.current.find(item => item.id === tab.id);
-      if (!selected || !current || current.type !== tab.type || current.welcome !== tab.welcome) return;
-      setInput(current, side ?? (!current.left ? 'left' : 'right'), selected);
-    } catch (error) { showNotice('Unable to open ' + input.name + ': ' + humanError(error)); }
-  }
-  async function browse(tab: CompareTab, side: 'left' | 'right') {
-    try {
-      const inputs = await window.api.browseInputs(tab.welcome ? undefined : tab.type);
-      const current = tabsRef.current.find(item => item.id === tab.id);
-      if (!current || current.type !== tab.type || current.welcome !== tab.welcome) return;
-      if (inputs.length === 1) setInput(current, side, inputs[0]);
-      else routeInputs(inputs, current.welcome ? undefined : current.type, false, current.welcome ? current.id : undefined);
-    }
-    catch (error) { showNotice(humanError(error)); }
+      // Match only newly pasted inputs, even when the second input converts Welcome into a comparison.
+      if (source === 'paste' && plan.kind !== 'pair') setPastedIds(inputs.map(input => input.id));
+      setNotice('');
+    }).catch(error => showNotice(humanError(error)));
+    return inputQueue.current;
   }
   function closeTab(id: string) {
     const tab = tabsRef.current.find(item => item.id === id);
@@ -1856,10 +1917,6 @@ function App() {
       }
     } catch (error) { showNotice(humanError(error)); }
   }
-  async function openFolderPair(left: string, right: string) {
-    try { routeInputs(await window.api.describeInputs([left, right])); }
-    catch (error) { showNotice(humanError(error)); }
-  }
   async function appClose() {
     try {
       if (primaryWindow.current) await window.api.setSettings({ tabs: tabsRef.current.map(persistentTab), activeTabId: activeId || undefined });
@@ -1907,8 +1964,10 @@ function App() {
           if (!selected.welcome) void validateInputs(next);
         }}><MaterialIcon name="swap_horiz" /></button>}
         <InputSlot side={side} input={selected[side]} recent={recent} type={active?.type}
-          highlighted={highlightSlots && (dropTarget === side || dropTarget === 'multiple')} onRefreshHistory={refreshHistory} onRemove={removeRecentFile}
-          onClear={() => clearInput(selected.id, side)} onBrowse={() => void browse(selected, side)} onReplace={input => void replaceFromHistory(selected, side, input)} />
+          highlighted={highlightSlots && (dropTarget === side || dropTarget === 'multiple' || pastedIds.includes(selected[side]?.id ?? ''))}
+          onRefreshHistory={refreshHistory} onRemove={removeRecentFile}
+          onClear={() => clearInput(selected.id, side)} onBrowse={directory => void submit({ directory }, side)}
+          onPaste={() => void submit('paste', side)} onReplace={input => void submit({ recent: input }, side)} />
       </Fragment>)}</div>
       {active ? <>
       {(active.busy || active.type === 'images') && <div className="progress"><div style={{ width: (active.busy ? active.progress : 0) + '%' }} /></div>}
@@ -1919,18 +1978,18 @@ function App() {
             {side === 'left' ? 'Original' : 'Changed'}: {active.inputIssues[side]}
           </div>)}
         </>}
-        {active.type === 'text' && <TextView key={active.id} tab={active} onSaved={(_, input) => refreshSavedText(input.path!)} onText={(side, text) => { const input = { ...(active[side] || { id: crypto.randomUUID(), name: side === 'left' ? 'Original text' : 'Changed text', types: ['text' as Mode] }), text }; setInput(active, side, input); }} onOption={patch => changeOptions(active, patch)} />}
+        {active.type === 'text' && <TextView key={active.id} tab={active} onSaved={(_, input) => refreshSavedText(input.path!)} onText={(side, text) => { const input = { ...(active[side] || { id: crypto.randomUUID(), name: side === 'left' ? 'Original text' : 'Changed text', types: ['text' as Mode] }), text }; setInput(active, side, input, true); }} onOption={patch => changeOptions(active, patch)} />}
         {active.type === 'documents' && <DocumentView tab={active} onDecision={(group, decision) => patchTab(active.id, { decisions: { ...active.decisions, [group]: decision } })} onOrder={rightPageOrder => changeOptions(active, { rightPageOrder })} />}
         {active.type === 'images' && <ImageView tab={active} errorBanner={comparisonError} onOption={patch => changeOptions(active, patch)} onFlickerChange={right => flickerFrames.current.set(active.id, right)} flickerProgressRef={flickerProgressRef} flickerPaused={pausedFlickerTabs.has(active.id)} manualFlickToken={manualFlickToken} transitionRunning={runningTransitionTabs.has(active.id)} />}
         {active.type === 'excel' && <ExcelView tab={active} onOption={patch => changeOptions(active, patch)} />}
-        {active.type === 'folders' && <FolderView tab={active} onOpenPair={(left, right) => void openFolderPair(left, right)} />}
+        {active.type === 'folders' && <FolderView tab={active} onOpenPair={(left, right) => void submit({ paths: [left, right] }, undefined, true)} />}
       </div><OptionsPanel tab={active} change={patch => changeOptions(active, patch)} flickerProgressRef={flickerProgressRef} flickerPaused={pausedFlickerTabs.has(active.id)} onToggleFlickerPaused={() => setPausedFlickerTabs(current => { const next = new Set(current); if (next.has(active.id)) next.delete(active.id); else next.add(active.id); return next; })} onManualFlick={() => setManualFlickToken(value => value + 1)} transitionRunning={runningTransitionTabs.has(active.id)} onToggleTransition={() => { const starting = !runningTransitionTabs.has(active.id); if (starting) changeOptions(active, { opacity: 0 }); setRunningTransitionTabs(current => { const next = new Set(current); if (starting) next.add(active.id); else next.delete(active.id); return next; }); }} /></div>
       </> : <>
         {selected.error && <div className="error-banner" role="alert">{selected.error}</div>}
         <Welcome key={selected.id} tab={selected} limit={historyLimit} recent={recent} onRemove={removeRecentFile} onCreate={type => void changeType(selected, type)}
-          onPick={input => void replaceFromHistory(selected, undefined, input)} onTextSaved={(_, input) => refreshSavedText(input.path!)} onCheckUpdates={() => void checkForUpdates(true)} />
+          onPick={input => void submit({ recent: input })} onTextSaved={(_, input) => refreshSavedText(input.path!)} onCheckUpdates={() => void checkForUpdates(true)} />
       </>}
-    </main> : <main className="empty-workspace"><MaterialIcon name="difference" className="empty-symbol" /><h2>Ready to compare</h2><p>Drop files or folders here, or start a new comparison.</p><button className="primary" onClick={addWelcomeTab}>New comparison</button></main>}
+    </main> : <main className="empty-workspace"><MaterialIcon name="difference" className="empty-symbol" /><h2>Ready to compare</h2><p>Paste (Ctrl+V) or drop files, folders, images or text here.</p><button className="primary" onClick={addWelcomeTab}>New comparison</button></main>}
     {updatePrompt && !updateDownload && !settingsOpen && <DraggableDialog title="Update available" eyebrow="NORWAYS DIFF CHECKER" icon="update" className="update-dialog" onClose={() => { if (!updateBusy) setUpdatePrompt(null); }}>
       <div className="update-dialog-body"><h2>Version {updatePrompt.publishedVersion} is available</h2><p>You have version {updatePrompt.currentVersion}. Choose when to install the update.</p></div>
       <div className="update-dialog-actions">
@@ -1948,7 +2007,11 @@ function App() {
     {dropTarget && !highlightSlots && <div className={'drop-overlay ' + (dropTarget === 'multiple' ? 'drop-multiple' : 'drop-single')} aria-hidden="true">
       {dropTarget === 'multiple' ? <span>Drop files or folders to compare</span> : <><div className={'drop-half ' + (dropTarget === 'left' ? 'active' : '')}>Original</div><div className={'drop-half ' + (dropTarget === 'right' ? 'active' : '')}>Changed</div></>}
     </div>}
-    {pairing && <Pairing inputs={pairing.inputs} type={pairing.type} onChangeType={type => setPairing({ ...pairing, type })} onCancel={() => setPairing(null)} onConfirm={(left, right, others, type) => { addTab(type, left, right, others, pairing.welcomeId); setPairing(null); }} />}
+    {pairing && <Pairing key={pairing.inputs[0].id} inputs={pairing.inputs} preferred={pairing.preferred} onCancel={() => setPairing(null)} onConfirm={(left, right, others, type) => {
+      openComparison(type, left, right, others, pairing.reuseId);
+      if (pairing.pasted) setPastedIds([left.id, right.id]);
+      setPairing(null);
+    }} />}
     {settingsOpen && <Settings prefs={prefs} appDataPath={appDataPath} contextMenuInstalled={contextMenuInstalled} contextMenuBusy={contextMenuBusy} initialQuery={settingsQuery} availableUpdate={availableUpdate} updateDownload={updateDownload} updateChecking={updateChecking} updateBusy={updateBusy}
       onPrefs={value => { prefsRef.current = value; setPrefs(value); }} onContextMenuBusy={setContextMenuBusy} onContextMenuInstalled={setContextMenuInstalled}
       onCheckUpdate={() => void checkForUpdates(true, false)} onInstallUpdate={update => void chooseUpdate('now', update)} onNotice={showNotice} onClose={() => { setSettingsOpen(false); setSettingsQuery(''); }} />}

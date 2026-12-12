@@ -6,10 +6,10 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { writeText, writeImage } from '@tauri-apps/plugin-clipboard-manager';
 import { Image } from '@tauri-apps/api/image';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import type { AppApi, Input, Mode } from './types';
+import type { AppApi } from './types';
 
 const current = getCurrentWebviewWindow();
-const fileActions = new Set(['startup_requests', 'take_open_paths', 'describe', 'file_history', 'forget_file', 'read_text_preview', 'save_text_preview', 'settings_get', 'settings_set', 'release_assets']);
+const fileActions = new Set(['startup_requests', 'take_open_paths', 'paste', 'describe', 'file_history', 'forget_file', 'read_text_preview', 'save_text_preview', 'settings_get', 'settings_set', 'release_assets']);
 const call = <T>(action: string, payload: unknown = null): Promise<T> => invoke<T>(fileActions.has(action) ? 'native_file_call' : 'native_call', { action, payload });
 const pendingDrags = new Map<string, Promise<unknown>>();
 const afterDragStarted = async <T>(token: string, action: string, payload: unknown = token): Promise<T> => {
@@ -26,11 +26,6 @@ const subscribe = <T>(name: string, callback: (payload: T) => void, local = fals
     if (disposed) unlisten(); else stop = unlisten;
   });
   return () => { disposed = true; stop?.(); };
-};
-const inputPaths = async (type?: Mode): Promise<Input[]> => {
-  const selection = await open({ multiple: true, directory: type === 'folders' });
-  const paths = !selection ? [] : Array.isArray(selection) ? selection : [selection];
-  return call<Input[]>('describe', paths);
 };
 const saveExport = async (kind: string, request: Record<string, unknown>, extension: string): Promise<string | null> => {
   const destination = await save({ defaultPath: String(request.title || 'comparison') + '.' + extension });
@@ -93,7 +88,11 @@ const api: AppApi = {
     }).catch(error => console.error('Unable to listen for Explorer files:', error));
     return () => { disposed = true; stop?.(); };
   },
-  browseInputs: inputPaths,
+  browsePaths: async directory => {
+    const selection = await open({ multiple: true, directory });
+    return !selection ? [] : Array.isArray(selection) ? selection : [selection];
+  },
+  pasteInputs: () => call('paste'),
   readTextPreview: path => call('read_text_preview', { path }),
   saveTextPreview: (path, revision, text) => call('save_text_preview', { path, revision, text }),
   preview: (input, options) => invoke('preview_async', { input, ...options }),

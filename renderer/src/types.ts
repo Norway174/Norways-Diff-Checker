@@ -1,5 +1,5 @@
 export type Mode = 'text' | 'images' | 'documents' | 'excel' | 'folders';
-export type Input = { id: string; name: string; path?: string; originalPath?: string; size?: number; types: Mode[]; text?: string };
+export type Input = { id: string; name: string; path?: string; originalPath?: string; temporary?: boolean; size?: number; types: Mode[]; text?: string };
 export type Rule = { value: string; regex: boolean };
 export type Options = {
   view: string;
@@ -100,7 +100,8 @@ export type AppApi = {
   forgetFile(path: string): Promise<void>;
   takeStartupOpenRequests(): Promise<{ paths: string[]; reuseExisting: boolean }[]>;
   onOpenPaths(callback: (paths: string[]) => Promise<void>): () => void;
-  browseInputs(type?: Mode): Promise<Input[]>;
+  browsePaths(directory: boolean): Promise<string[]>;
+  pasteInputs(): Promise<Input[]>;
   readTextPreview(path: string): Promise<{ text: string; revision: string }>;
   saveTextPreview(path: string, revision: string, text: string): Promise<void>;
   preview(input: Pick<Input, 'path'>, options?: { page: number; password?: string }): Promise<string | null>;
