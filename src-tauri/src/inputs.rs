@@ -27,7 +27,9 @@ pub fn arguments(args: impl IntoIterator<Item = String>, cwd: &Path) -> Vec<Stri
     args.into_iter()
         .skip(1)
         .filter(|arg| !arg.is_empty() && !arg.starts_with("--"))
-        .map(|arg| cwd.join(arg).to_string_lossy().into_owned())
+        .map(|arg| cwd.join(arg))
+        .filter(|path| path.exists())
+        .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
 
@@ -141,13 +143,17 @@ mod tests {
     }
 
     #[test]
-    fn arguments_keep_order_and_resolve_against_invoking_directory() {
-        let args = ["app", "--", "first file", "second"].map(str::to_owned);
-        let cwd = std::env::temp_dir();
+    fn arguments_skip_missing_paths_and_keep_existing_paths_in_order() {
+        let dir = SnapshotDir::new().unwrap();
+        let cwd = &dir.0;
+        let file = cwd.join("first file");
+        let folder = cwd.join("second");
+        std::fs::write(&file, "example").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let args = ["app", "--", "first file", "missing", "second"].map(str::to_owned);
         assert_eq!(
-            arguments(args, &cwd),
-            [cwd.join("first file"), cwd.join("second")]
-                .map(|path| path.to_string_lossy().into_owned())
+            arguments(args, cwd),
+            [file, folder].map(|path| path.to_string_lossy().into_owned())
         );
     }
 
