@@ -1,5 +1,5 @@
 export type Mode = 'text' | 'images' | 'documents' | 'excel' | 'folders';
-export type Input = { id: string; name: string; path?: string; originalPath?: string; temporary?: boolean; size?: number; types: Mode[]; text?: string };
+export type Input = { id: string; name: string; path?: string; temporary?: boolean; size?: number; types: Mode[]; text?: string };
 export type Rule = { value: string; regex: boolean };
 export type Options = {
   view: string;
@@ -72,8 +72,7 @@ export type CompareTab = {
   scans?: { at: string; count: number; changed: number; options: Partial<Options> }[];
   decisions?: Record<number, 'accept' | 'reject'>;
 };
-export type RecentCompare = { type: Mode; left: string; right: string };
-export type Preferences = { restoreTabs: boolean; recentCompareLimit: number; recentCompares: RecentCompare[]; lastImageView?: string; tabs?: CompareTab[]; activeTabId?: string; skippedUpdateVersion?: string };
+export type Preferences = { restoreTabs: boolean; recentCompareLimit: number; lastImageView?: string; tabs?: CompareTab[]; activeTabId?: string; skippedUpdateVersion?: string };
 export type CompareEvent = { id: string; kind: 'progress' | 'image-ready' | 'result' | 'error' | 'cancelled'; value?: number; phase?: string; images?: PreparedImages; result?: any; error?: string; code?: string };
 export type LibreOfficeStatus = { installed: boolean; version: string; downloadBytes: number; installedBytes: number; installedBytesEstimate: number };
 export type DependencyProgress = { phase: string; receivedBytes: number; totalBytes: number; percent: number };

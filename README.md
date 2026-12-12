@@ -46,7 +46,7 @@ The app opens a Welcome tab by default. Settings can restore previous tabs inste
 - Without an explicit side, the first input fills Original, then Changed. In a full compatible comparison a single untargeted input replaces Changed. Two inputs start a comparison together. Three or more open a chooser where the selected pair determines the available modes.
 - Welcome detects the comparison type when both sides are ready. A compatible mode selected up front takes priority. A new pair opens separately when a comparison is already populated.
 - Click an image thumbnail in **Original** or **Changed** to open a larger preview. Press **Esc** to close it. Other inputs show a file-type icon.
-- Pasted screenshots are temporary PNGs removed on normal app exit. Pasted text and screenshots stay out of recent files and restored tabs.
+- Pasted screenshots and their comparison previews are removed when the app exits normally. The next launch clears screenshots and previews left by an interrupted session. Pasted text and screenshots stay out of recent files and restored tabs.
 
 Click the **comparison title** in the header to switch between modes or rename the tab. The selected files stay in place when you switch modes, even if the new mode can't read them. Errors appear in the comparison area instead of replacing the filenames. **Recent files** shows the same list in every comparison dropdown and on Welcome, regardless of file type, with thumbnails for images. A single input requiring a different mode can open in a new tab. A file with an unknown extension selected for a specific side is checked against the current mode. Hover over a recent file or an input box to reveal **×**, or focus the item and press **Delete**. Removing a recent file only changes history. Clearing Original or Changed only clears that side. Neither action deletes the file from disk.
 
@@ -62,7 +62,7 @@ Comparisons run in the background. When all comparison workers are busy, additio
 
 Download the latest installer or portable app from the [GitHub Releases page](https://github.com/Norway174/Norways-Diff-Checker/releases).
 
-Installed copies check the release GitHub marks as **Latest**. The updater compares the release title with the installed version as exact strings, without interpreting them as numbers. If the strings differ, it offers that release—even if its version looks older. Portable and development copies do not self-update. **Update Now** closes the app, installs silently, and reopens the app after a successful update. If installation fails, Windows displays an error and the updater records details in `cache\updates\last-error.txt` under the app’s data folder.
+Installed copies check the release GitHub marks as **Latest**. The updater compares the release title with the installed version as exact strings, without interpreting them as numbers. If the strings differ, it offers that release—even if its version looks older. Portable and development copies do not self-update. **Update Now** closes the app, installs silently, and reopens the app after a successful update. **Update on Close** installs after the last window closes and leaves the app closed. If installation fails, Windows displays an error and the updater records details in `cache\updates\last-error.txt` under the app’s data folder.
 
 ## Issues
 
@@ -97,4 +97,6 @@ The executable is written to `src-tauri/target/release`.
 
 ### App data
 
-The default install and data folder is `%LOCALAPPDATA%\NorwaysDiffChecker`, with the self-contained application executable and `preferences.json` directly in that folder. The installer can use any location and records that root in `HKCU\Software\NorwaysDiffChecker\AppPath`. On startup, the app looks for settings beside its executable and one folder above it, then uses the registered install root, then checks the default Local AppData root. If none exists, it creates settings beside the executable, which lets a portable copy run from any folder.
+The default install folder is %LOCALAPPDATA%\NorwaysDiffChecker. The installer registers the chosen folder in HKCU\Software\NorwaysDiffChecker\AppPath and updates an installed copy in place. Uninstall removes the program and its shortcuts while preserving local preferences, downloaded dependencies, and user files.
+
+Both installed and portable copies store preferences.json and downloaded dependencies beside the executable. Each portable copy uses its own folder and can run from any writable location.

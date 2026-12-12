@@ -1,7 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$InstallDir,
-    [Parameter(Mandatory)][string]$SourceDir,
-    [Parameter(Mandatory)][string]$ExpectedCommit,
+    [Parameter(Mandatory)][string]$SourceExe,
     [Parameter(Mandatory)][string]$SelfInstaller
 )
 $ErrorActionPreference = 'Stop'
@@ -12,43 +11,63 @@ trap {
     Write-Error -ErrorRecord $_ -ErrorAction Continue
     exit 1
 }
-if ($ExpectedCommit -notmatch '^[0-9a-fA-F]{40}$') {
-    throw 'The installer contains invalid build metadata.'
-}
-$source = [IO.Path]::GetFullPath($SourceDir)
-$sourceExe = Join-Path $source 'norways-diff-checker.exe'
-if (!(Test-Path -LiteralPath $sourceExe -PathType Leaf)) { throw 'The portable package has no application executable.' }
+
 $destination = [IO.Path]::GetFullPath($InstallDir)
-if ([IO.Path]::GetPathRoot($destination).TrimEnd('\') -eq $destination.TrimEnd('\')) { throw 'The install folder cannot be a drive root.' }
-$appDir = Join-Path $destination 'app'
-$backupApp = Join-Path $destination 'app.previous'
+if ([IO.Path]::GetPathRoot($destination).TrimEnd('\') -eq $destination.TrimEnd('\')) {
+    throw 'The install folder cannot be a drive root.'
+}
 $installedExe = Join-Path $destination 'norways-diff-checker.exe'
-$backupExe = Join-Path $destination 'norways-diff-checker.exe.previous'
-for ($attempt = 0; $attempt -lt 60; $attempt++) {
-    $running = @(Get-Process -Name 'norways-diff-checker' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installedExe -or $_.Path -eq (Join-Path $appDir 'norways-diff-checker.exe') })
-    if ($running.Count -eq 0) { break }
-    Start-Sleep -Seconds 1
+$installedInstaller = Join-Path $destination 'Installer.exe'
+
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+while (Get-Process -Name 'norways-diff-checker' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installedExe }) {
+    if ([DateTime]::UtcNow -ge $deadline) { throw 'Close Norways Diff Checker and run the installer again.' }
+    Start-Sleep -Milliseconds 500
 }
-if (@(Get-Process -Name 'norways-diff-checker' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installedExe -or $_.Path -eq (Join-Path $appDir 'norways-diff-checker.exe') }).Count -gt 0) {
-    throw 'Close Norways Diff Checker and run the installer again.'
-}
+
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
-if (Test-Path -LiteralPath $backupApp) { Remove-Item -LiteralPath $backupApp -Recurse -Force }
-if (Test-Path -LiteralPath $backupExe) { Remove-Item -LiteralPath $backupExe -Force }
-if (Test-Path -LiteralPath $appDir) { Move-Item -LiteralPath $appDir -Destination $backupApp }
-if (Test-Path -LiteralPath $installedExe) { Move-Item -LiteralPath $installedExe -Destination $backupExe }
-try {
-    Copy-Item -LiteralPath $sourceExe -Destination $installedExe -Force
-    $installedInstaller = Join-Path $destination 'Installer.exe'
-    if (![string]::Equals([IO.Path]::GetFullPath($SelfInstaller), [IO.Path]::GetFullPath($installedInstaller), [StringComparison]::OrdinalIgnoreCase)) {
-        Copy-Item -LiteralPath $SelfInstaller -Destination $installedInstaller -Force
-    }
-    Remove-Item -LiteralPath $backupApp -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue
-} catch {
-    Remove-Item -LiteralPath $installedExe -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $backupApp) { Move-Item -LiteralPath $backupApp -Destination $appDir }
-    if (Test-Path -LiteralPath $backupExe) { Move-Item -LiteralPath $backupExe -Destination $installedExe }
-    throw
+$files = @(@{ Source = $SourceExe; Target = $installedExe })
+if (![string]::Equals([IO.Path]::GetFullPath($SelfInstaller), $installedInstaller, [StringComparison]::OrdinalIgnoreCase)) {
+    $files += @{ Source = $SelfInstaller; Target = $installedInstaller }
 }
-Write-Output "Installed build $ExpectedCommit"
+foreach ($file in $files) {
+    $suffix = [Guid]::NewGuid().ToString('N')
+    $file.Stage = Join-Path $destination ('.ndc-stage-' + $suffix)
+    $file.Backup = Join-Path $destination ('.ndc-backup-' + $suffix)
+    $file.Committed = $false
+}
+
+try {
+    foreach ($file in $files) { [IO.File]::Copy($file.Source, $file.Stage) }
+    foreach ($file in $files) {
+        if ([IO.File]::Exists($file.Target)) {
+            [IO.File]::Replace($file.Stage, $file.Target, $file.Backup)
+        } else {
+            [IO.File]::Move($file.Stage, $file.Target)
+        }
+        $file.Committed = $true
+    }
+} catch {
+    $failure = $_
+    for ($index = $files.Count - 1; $index -ge 0; $index--) {
+        $file = $files[$index]
+        if (!$file.Committed) { continue }
+        try {
+            if ([IO.File]::Exists($file.Backup)) {
+                [IO.File]::Replace($file.Backup, $file.Target, [NullString]::Value)
+            } else {
+                [IO.File]::Delete($file.Target)
+            }
+        } catch {
+            Write-Warning "Could not restore $($file.Target). Any backup is at $($file.Backup)."
+        }
+    }
+    throw $failure
+} finally {
+    foreach ($file in $files) {
+        Remove-Item -LiteralPath $file.Stage -ErrorAction SilentlyContinue
+    }
+}
+foreach ($file in $files) {
+    Remove-Item -LiteralPath $file.Backup -ErrorAction SilentlyContinue
+}

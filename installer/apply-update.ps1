@@ -14,7 +14,9 @@ try {
         throw "The installer did not complete the update (exit code $($process.ExitCode)). $details`nTry running the installer from GitHub Releases manually."
     }
     Remove-Item Env:\NDC_UPDATE_ERROR_LOG
-    Start-Process -FilePath (Join-Path $installed.AppPath 'norways-diff-checker.exe')
+    if ($env:NDC_UPDATE_REOPEN -eq '1') {
+        Start-Process -FilePath (Join-Path $installed.AppPath 'norways-diff-checker.exe')
+    }
 } catch {
     $message = $_.Exception.Message
     try { Set-Content -LiteralPath $log -Value $message -Encoding UTF8 } catch {}

@@ -3,6 +3,7 @@ use calamine::{open_workbook_auto, Reader};
 use image::{DynamicImage, ImageBuffer, ImageEncoder, Rgba, RgbaImage};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams, TextItem};
 use pdfium_render::prelude::*;
+use quick_xml::{events::{BytesRef, Event}, Reader as XmlReader};
 use regex::Regex;
 use rten::Model;
 use serde_json::{json, Value};
@@ -44,10 +45,11 @@ fn read_input(input: &Value) -> Result<String, String> {
     if metadata.len() > 512 * 1024 * 1024 {
         return Err("Text input exceeds 512 MB.".into());
     }
-    Ok(String::from_utf8_lossy(&fs::read(path).map_err(|e| e.to_string())?).to_string())
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(crate::strip_utf8_bom(&bytes)).into_owned())
 }
 fn normalize(mut text: String, options: &Value) -> String {
-    text = text.replace("\r\n", "\n");
+    text = text.replace("\r\n", "\n").replace('\r', "\n");
     if let Some(rules) = options.get("ignoreRules").and_then(Value::as_array) {
         for rule in rules {
             let pattern = field(rule, "value");
@@ -224,7 +226,6 @@ fn folder_scan(
     };
     for entry in WalkDir::new(root)
         .follow_links(false)
-        .max_depth(64)
         .into_iter()
         .filter_entry(visible)
     {
@@ -347,7 +348,11 @@ fn save_asset(root: &Path, id: &str, name: &str, image: &RgbaImage) -> Result<St
         return Err("Invalid image asset ID.".into());
     }
     let dir = root.join("cache/comparison-assets").join(id);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
     let file = File::create(dir.join(name)).map_err(|e| e.to_string())?;
     let mut writer = std::io::BufWriter::new(file);
     image::codecs::png::PngEncoder::new(&mut writer)
@@ -356,6 +361,22 @@ fn save_asset(root: &Path, id: &str, name: &str, image: &RgbaImage) -> Result<St
     writer.flush().map_err(|e| e.to_string())?;
     Ok(format!("http://ndc-asset.localhost/{id}/{name}"))
 }
+const IMAGE_WORK_BUDGET: u64 = 384 * 1024 * 1024;
+
+fn pixels(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
+fn check_image_memory(buffers: &[(u64, u64)]) -> Result<(), String> {
+    let bytes = buffers.iter().fold(0u64, |total, (pixels, bytes_per_pixel)| {
+        total.saturating_add(pixels.saturating_mul(*bytes_per_pixel))
+    });
+    if bytes > IMAGE_WORK_BUDGET {
+        return Err("This image comparison exceeds the memory limit. Reduce the image dimensions, scale, or offset.".into());
+    }
+    Ok(())
+}
+
 fn load_image(path: &Path) -> Result<DynamicImage, String> {
     if path
         .extension()
@@ -364,15 +385,21 @@ fn load_image(path: &Path) -> Result<DynamicImage, String> {
         .eq_ignore_ascii_case("heic")
     {
         let decoded = heif_oxide::decode_file(path).map_err(|e| e.to_string())?;
+        check_image_memory(&[(pixels(decoded.width, decoded.height), 12)])?;
         let image = RgbaImage::from_raw(decoded.width, decoded.height, decoded.to_rgba8())
             .ok_or("Invalid decoded HEIC dimensions")?;
         Ok(DynamicImage::ImageRgba8(image))
     } else {
-        image::ImageReader::open(path)
+        let open = || image::ImageReader::open(path)
             .and_then(|reader| reader.with_guessed_format())
-            .map_err(|e| e.to_string())?
-            .decode()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        let (width, height) = open()?.into_dimensions().map_err(|e| e.to_string())?;
+        check_image_memory(&[(pixels(width, height), 12)])?;
+        let mut reader = open()?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(IMAGE_WORK_BUDGET);
+        reader.limits(limits);
+        reader.decode().map_err(|e| e.to_string())
     }
 }
 fn pdfium(root: &Path) -> Result<Pdfium, String> {
@@ -459,12 +486,11 @@ fn ocr_image(root: &Path, image: &RgbaImage) -> Result<(String, Vec<Value>), Str
     Ok((text.join("\n"), words))
 }
 fn image_shift(left: &RgbaImage, right: &RgbaImage) -> (i32, i32) {
-    let a = DynamicImage::ImageRgba8(left.clone())
-        .resize_exact(128, 128, image::imageops::FilterType::Triangle)
-        .to_luma8();
-    let b = DynamicImage::ImageRgba8(right.clone())
-        .resize_exact(128, 128, image::imageops::FilterType::Triangle)
-        .to_luma8();
+    let downsample = |image: &RgbaImage| DynamicImage::ImageRgba8(
+        image::imageops::resize(image, 128, 128, image::imageops::FilterType::Triangle),
+    ).to_luma8();
+    let a = downsample(left);
+    let b = downsample(right);
     let mut best = (f64::MAX, 0, 0);
     for dy in (-12i32..=12).step_by(2) {
         for dx in (-12i32..=12).step_by(2) {
@@ -492,15 +518,17 @@ fn image_shift(left: &RgbaImage, right: &RgbaImage) -> (i32, i32) {
         (best.2 as f64 * left.height().max(right.height()) as f64 / 128.0).round() as i32,
     )
 }
-fn rotate_image(image: &RgbaImage, degrees: f64) -> RgbaImage {
-    if degrees.abs() < 0.001 {
-        return image.clone();
-    }
+fn rotated_dimensions(width: u32, height: u32, degrees: f64) -> (u32, u32) {
     let radians = degrees.to_radians();
     let cos = radians.cos().abs();
     let sin = radians.sin().abs();
-    let width = (image.width() as f64 * cos + image.height() as f64 * sin).ceil() as u32;
-    let height = (image.width() as f64 * sin + image.height() as f64 * cos).ceil() as u32;
+    ((width as f64 * cos + height as f64 * sin).ceil() as u32,
+     (width as f64 * sin + height as f64 * cos).ceil() as u32)
+}
+
+fn rotate_image(image: &RgbaImage, degrees: f64) -> RgbaImage {
+    let radians = degrees.to_radians();
+    let (width, height) = rotated_dimensions(image.width(), image.height(), degrees);
     let mut padded = ImageBuffer::from_pixel(width, height, Rgba([0, 0, 0, 0]));
     image::imageops::overlay(
         &mut padded,
@@ -519,10 +547,8 @@ fn perspective_warp(
     image: &RgbaImage,
     horizontal: f64,
     vertical: f64,
+    cancelled: &AtomicBool,
 ) -> Result<RgbaImage, String> {
-    if horizontal.abs() < 0.001 && vertical.abs() < 0.001 {
-        return Ok(image.clone());
-    }
     let (width, height) = image.dimensions();
     if width as u64 * height as u64 > 30_000_000 {
         return Err("Perspective adjustment supports images up to 30 million pixels.".into());
@@ -576,6 +602,7 @@ fn perspective_warp(
     let h = equations.map(|row| row[8]);
     let mut output = ImageBuffer::from_pixel(width, height, Rgba([0, 0, 0, 0]));
     for y in 0..height {
+        check_cancelled(cancelled)?;
         for x in 0..width {
             let d = h[6] * x as f64 + h[7] * y as f64 + 1.0;
             let sx = (h[0] * x as f64 + h[1] * y as f64 + h[2]) / d;
@@ -647,7 +674,7 @@ mod input_probe_tests {
     #[test]
     fn aligned_preview_is_published_before_analysis_and_reused_in_results() {
         let root = std::env::temp_dir().join(format!("ndc-preview-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("cache/comparison-assets")).unwrap();
         let left = root.join("original.png");
         let right = root.join("changed.png");
         RgbaImage::from_pixel(5, 3, Rgba([12, 34, 56, 255])).save(&left).unwrap();
@@ -670,6 +697,36 @@ mod input_probe_tests {
         assert_eq!(preview["splitRightWidth"], 3);
         assert_eq!(preview["splitRightHeight"], 6);
         for (key, value) in preview.as_object().unwrap() { assert_eq!(&result[key], value, "{key}"); }
+    }
+
+    #[test]
+    fn image_analysis_checks_cancellation_while_grouping_regions() {
+        let temp = std::env::temp_dir().join(format!("ndc-cancel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(temp.join("cache/comparison-assets")).unwrap();
+        let left = temp.join("before.png");
+        let right = temp.join("after.png");
+        RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 255])).save(&left).unwrap();
+        RgbaImage::from_pixel(4, 4, Rgba([255, 255, 255, 255])).save(&right).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let result = run(
+            &json!({"id":uuid::Uuid::new_v4(),"type":"images","left":{"path":left},"right":{"path":right}}),
+            &temp,
+            &cancelled,
+            |progress| {
+                if progress["phase"] == "Grouping changed regions" {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            },
+            |_| {},
+        );
+        fs::remove_dir_all(temp).unwrap();
+        assert_eq!(result.unwrap_err(), "Comparison cancelled.");
+    }
+
+    #[test]
+    fn image_memory_budget_counts_canvas_and_source_buffers_together() {
+        assert!(check_image_memory(&[(8_294_400, 21), (8_294_400, 8)]).is_ok());
+        assert!(check_image_memory(&[(36_000_000, 21), (8_294_400, 8)]).is_err());
     }
 
     #[test]
@@ -749,6 +806,7 @@ fn image_result(
     } else {
         load_image(&left_path)?.to_rgba8()
     };
+    check_cancelled(cancelled)?;
     let mut right_source = if right_path
         .extension()
         .and_then(|e| e.to_str())
@@ -765,43 +823,87 @@ fn image_result(
         load_image(&right_path)?.to_rgba8()
     };
     let options = &request["options"];
+    let left_pixels = pixels(left_source.width(), left_source.height());
+    let right_pixels = pixels(right_source.width(), right_source.height());
+    let scale = (number(options, "scale", 100.0) / 100.0).clamp(0.1, 4.0);
+    let scaled_width = (right_source.width() as f64 * scale).round().max(1.0) as u32;
+    let scaled_height = (right_source.height() as f64 * scale).round().max(1.0) as u32;
+    let scaling = (scaled_width, scaled_height) != right_source.dimensions();
+    let scaled_pixels = pixels(scaled_width, scaled_height);
+    let rotation = number(options, "rotation", 0.0) % 360.0;
+    let rotating = rotation.abs() >= 0.001;
+    let (right_width, right_height) = if rotating {
+        rotated_dimensions(scaled_width, scaled_height, rotation)
+    } else {
+        (scaled_width, scaled_height)
+    };
+    let rotated_pixels = pixels(right_width, right_height);
+    let perspective_x = number(options, "perspectiveX", 0.0);
+    let perspective_y = number(options, "perspectiveY", 0.0);
+    let warping = perspective_x.abs() >= 0.001 || perspective_y.abs() >= 0.001;
+    if scaling {
+        check_image_memory(&[(left_pixels, 4), (right_pixels, 4), (scaled_pixels, 4),
+            (pixels(right_source.width(), scaled_height), 16)])?;
+    }
+    if rotating {
+        check_image_memory(&[(left_pixels, 4), (scaled_pixels, 4), (rotated_pixels, 8)])?;
+    }
+    if warping {
+        check_image_memory(&[(left_pixels, 4), (rotated_pixels, 8)])?;
+    }
+    let canvas = |automatic: (i32, i32)| {
+        let x = i64::from(number(options, "offsetX", 0.0).round() as i32) + i64::from(automatic.0);
+        let y = i64::from(number(options, "offsetY", 0.0).round() as i32) + i64::from(automatic.1);
+        let dimension = |left: u32, right: u32, offset: i64| {
+            u32::try_from((i64::from(left) + (-offset).max(0)).max(i64::from(right) + offset.max(0)))
+                .map_err(|_| "Aligned image canvas dimensions are too large.")
+        };
+        let width = dimension(left_source.width(), right_width, x)?;
+        let height = dimension(left_source.height(), right_height, y)?;
+        // RGBA layers, mask, and the worst-case region queue.
+        check_image_memory(&[(left_pixels, 4), (rotated_pixels, 4), (pixels(width, height), 21)])?;
+        Ok::<_, String>((width, height, x, y))
+    };
+    let auto_align = bool_field(options, "autoAlign");
+    if auto_align {
+        let resize_scratch = pixels(left_source.width().max(right_width), 128);
+        check_image_memory(&[(left_pixels, 4), (rotated_pixels, 4), (resize_scratch, 16)])?;
+    } else {
+        canvas((0, 0))?;
+    }
+    check_cancelled(cancelled)?;
     if bool_field(options, "flipX") {
         image::imageops::flip_horizontal_in_place(&mut right_source);
     }
     if bool_field(options, "flipY") {
         image::imageops::flip_vertical_in_place(&mut right_source);
     }
-    let scale = (number(options, "scale", 100.0) / 100.0).clamp(0.1, 4.0);
-    if (scale - 1.0).abs() > f64::EPSILON {
+    if scaling {
         right_source = image::imageops::resize(
             &right_source,
-            (right_source.width() as f64 * scale).round().max(1.0) as u32,
-            (right_source.height() as f64 * scale).round().max(1.0) as u32,
+            scaled_width,
+            scaled_height,
             image::imageops::FilterType::Lanczos3,
         );
     }
-    right_source = rotate_image(&right_source, number(options, "rotation", 0.0));
-    right_source = perspective_warp(
-        &right_source,
-        number(options, "perspectiveX", 0.0),
-        number(options, "perspectiveY", 0.0),
-    )?;
-    let automatic = if bool_field(options, "autoAlign") {
+    check_cancelled(cancelled)?;
+    if rotating {
+        right_source = rotate_image(&right_source, rotation);
+    }
+    if warping {
+        right_source = perspective_warp(&right_source, perspective_x, perspective_y, cancelled)?;
+    }
+    check_cancelled(cancelled)?;
+    let automatic = if auto_align {
         image_shift(&left_source, &right_source)
     } else {
         (0, 0)
     };
-    let offset_x = number(options, "offsetX", 0.0).round() as i32 + automatic.0;
-    let offset_y = number(options, "offsetY", 0.0).round() as i32 + automatic.1;
-    let left_x = 0.max(-offset_x) as u32;
-    let left_y = 0.max(-offset_y) as u32;
-    let right_x = (left_x as i32 + offset_x) as u32;
-    let right_y = (left_y as i32 + offset_y) as u32;
-    let width = (left_x + left_source.width()).max(right_x + right_source.width());
-    let height = (left_y + left_source.height()).max(right_y + right_source.height());
-    if width as u64 * height as u64 > 250_000_000 {
-        return Err("Aligned image canvas exceeds 250 megapixels.".into());
-    }
+    let (width, height, offset_x, offset_y) = canvas(automatic)?;
+    let left_x = (-offset_x).max(0);
+    let left_y = (-offset_y).max(0);
+    let right_x = offset_x.max(0);
+    let right_y = offset_y.max(0);
     let mut left = ImageBuffer::from_pixel(width, height, Rgba([0, 0, 0, 0]));
     let mut right = left.clone();
     image::imageops::overlay(&mut left, &left_source, left_x.into(), left_y.into());
@@ -856,17 +958,22 @@ fn image_result(
             }
         }
     }
+    progress(json!({"value":70, "phase":"Grouping changed regions"}));
     let mut regions: Vec<Value> = Vec::new();
+    let mut queue = VecDeque::new();
+    let min_region = number(options, "minRegionSize", 1.0).max(1.0) as usize;
     for start in 0..mask.len() {
+        if start % 1024 == 0 { check_cancelled(cancelled)?; }
         if !mask[start] {
             continue;
         }
-        let mut queue = VecDeque::from([start]);
+        queue.push_back(start as u32);
         mask[start] = false;
         let (mut x0, mut y0, mut x1, mut y1, mut area) = (width, height, 0u32, 0u32, 0usize);
         while let Some(index) = queue.pop_front() {
-            let x = index as u32 % width;
-            let y = index as u32 / width;
+            if area % 1024 == 0 { check_cancelled(cancelled)?; }
+            let x = index % width;
+            let y = index / width;
             area += 1;
             x0 = x0.min(x);
             y0 = y0.min(y);
@@ -876,12 +983,12 @@ fn image_result(
                 if x > 0 { Some(index - 1) } else { None },
                 if x + 1 < width { Some(index + 1) } else { None },
                 if y > 0 {
-                    Some(index - width as usize)
+                    Some(index - width)
                 } else {
                     None
                 },
                 if y + 1 < height {
-                    Some(index + width as usize)
+                    Some(index + width)
                 } else {
                     None
                 },
@@ -889,16 +996,21 @@ fn image_result(
             .into_iter()
             .flatten()
             {
-                if mask[next] {
-                    mask[next] = false;
+                if mask[next as usize] {
+                    mask[next as usize] = false;
                     queue.push_back(next);
                 }
             }
         }
-        if area >= number(options, "minRegionSize", 1.0).max(1.0) as usize {
+        if area >= min_region {
+            if regions.len() >= 100_000 {
+                return Err("Too many separate changed regions. Increase the minimum region size or pixel threshold.".into());
+            }
             regions.push(json!({"x":x0,"y":y0,"width":x1-x0+1,"height":y1-y0+1,"pixels":area}));
         }
     }
+    drop(mask);
+    drop(queue);
     regions.sort_by_key(|r| std::cmp::Reverse(r["pixels"].as_u64().unwrap_or(0)));
     let gap = number(options, "regionGap", 0.0).clamp(0.0, 100.0) as u64;
     if gap > 0 && regions.len() <= 10_000 {
@@ -906,6 +1018,7 @@ fn image_result(
         while i < regions.len() {
             let mut j = i + 1;
             while j < regions.len() {
+                if j % 128 == 0 { check_cancelled(cancelled)?; }
                 let a = &regions[i];
                 let b = &regions[j];
                 let (ax, ay, aw, ah) = (
@@ -946,18 +1059,18 @@ fn image_result(
         regions.sort_by_key(|r| std::cmp::Reverse(r["pixels"].as_u64().unwrap_or(0)));
     }
     for region in regions.iter_mut().take(30) {
+        check_cancelled(cancelled)?;
         let x = region["x"].as_u64().unwrap_or(0) as u32;
         let y = region["y"].as_u64().unwrap_or(0) as u32;
         let w = region["width"].as_u64().unwrap_or(1) as u32;
         let h = region["height"].as_u64().unwrap_or(1) as u32;
-        let l = image::imageops::crop_imm(&left, x, y, w, h).to_image();
-        let r = image::imageops::crop_imm(&right, x, y, w, h).to_image();
-        region["previewLeft"] = json!(data_url(&encode_png(
-            &DynamicImage::ImageRgba8(l).thumbnail(96, 64).to_rgba8()
-        )?));
-        region["previewRight"] = json!(data_url(&encode_png(
-            &DynamicImage::ImageRgba8(r).thumbnail(96, 64).to_rgba8()
-        )?));
+        let thumbnail = |source: &RgbaImage| {
+            let crop = image::imageops::crop_imm(source, x, y, w, h).to_image();
+            encode_png(&DynamicImage::ImageRgba8(crop).thumbnail(96, 64).to_rgba8())
+                .map(|bytes| data_url(&bytes))
+        };
+        region["previewLeft"] = json!(thumbnail(&left)?);
+        region["previewRight"] = json!(thumbnail(&right)?);
     }
     let diff_data = save_asset(root, asset_id, "diff.png", &diff)?;
     let subtract_data = save_asset(root, asset_id, "subtract.png", &subtract)?;
@@ -1013,12 +1126,12 @@ pub fn run(
 
 fn excel_result(request: &Value, cancelled: &AtomicBool, progress: &impl Fn(Value)) -> Result<Value, String> {
     progress(json!({"value":10,"phase":"Reading spreadsheets"}));
-    let (left_sheets, left_name, mut left_rows, left_cols) = read_spreadsheet(
+    let (left_sheets, left_name, mut left_rows, left_cols, left_start) = read_spreadsheet(
         &input_path(&request["left"])?,
         field(&request["options"], "leftSheet"),
     )?;
     check_cancelled(cancelled)?;
-    let (right_sheets, right_name, mut right_rows, right_cols) = read_spreadsheet(
+    let (right_sheets, right_name, mut right_rows, right_cols, right_start) = read_spreadsheet(
         &input_path(&request["right"])?,
         field(&request["options"], "rightSheet"),
     )?;
@@ -1066,8 +1179,8 @@ fn excel_result(request: &Value, cancelled: &AtomicBool, progress: &impl Fn(Valu
     };
     left_rows = align_columns(left_rows, true);
     right_rows = align_columns(right_rows, false);
-    let mut left_sources: Vec<usize> = (1..=left_rows.len()).collect();
-    let mut right_sources: Vec<usize> = (1..=right_rows.len()).collect();
+    let mut left_sources: Vec<usize> = (left_start.0 + 1..=left_start.0 + left_rows.len()).collect();
+    let mut right_sources: Vec<usize> = (right_start.0 + 1..=right_start.0 + right_rows.len()).collect();
     let sort_col = field(options, "sortColumn")
         .bytes()
         .fold(0usize, |n, b| {
@@ -1144,7 +1257,7 @@ fn excel_result(request: &Value, cancelled: &AtomicBool, progress: &impl Fn(Valu
         .collect();
     let column_positions: Vec<Value> = column_positions
         .iter()
-        .map(|(l, r)| json!({"left":l,"right":r}))
+        .map(|(l, r)| json!({"left":l.map(|i| i + left_start.1),"right":r.map(|i| i + right_start.1)}))
         .collect();
     left_rows = paired_left;
     right_rows = paired_right;
@@ -1179,7 +1292,7 @@ fn excel_result(request: &Value, cancelled: &AtomicBool, progress: &impl Fn(Valu
 fn read_spreadsheet(
     path: &Path,
     preferred: &str,
-) -> Result<(Vec<String>, String, Vec<Vec<Value>>, usize), String> {
+) -> Result<(Vec<String>, String, Vec<Vec<Value>>, usize, (usize, usize)), String> {
     let extension = path
         .extension()
         .and_then(|s| s.to_str())
@@ -1218,7 +1331,7 @@ fn read_spreadsheet(
             }
         }
         let name = "Sheet1".to_string();
-        return Ok((vec![name.clone()], name, rows, width));
+        return Ok((vec![name.clone()], name, rows, width, (0, 0)));
     }
     let mut book = open_workbook_auto(path).map_err(|e| e.to_string())?;
     let sheets = book.sheet_names().to_vec();
@@ -1256,7 +1369,7 @@ fn read_spreadsheet(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    Ok((sheets, name, rows, range.width()))
+    Ok((sheets, name, rows, range.width(), (start.0 as usize, start.1 as usize)))
 }
 
 fn normalized_cell(value: &str, options: &Value) -> String {
@@ -1342,6 +1455,94 @@ fn align_keys(left: &[String], right: &[String]) -> Vec<(Option<usize>, Option<u
     result
 }
 
+fn append_xml_reference(text: &mut String, reference: BytesRef<'_>) -> Result<(), String> {
+    if let Some(character) = reference.resolve_char_ref().map_err(|e| e.to_string())? {
+        text.push(character);
+    } else {
+        let name = reference.decode().map_err(|e| e.to_string())?;
+        let entity = quick_xml::escape::resolve_predefined_entity(&name)
+            .ok_or_else(|| format!("Unknown XML entity: &{name};"))?;
+        text.push_str(entity);
+    }
+    Ok(())
+}
+
+fn office_part(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<String, String> {
+    let mut xml = String::new();
+    archive.by_name(name).map_err(|e| format!("{name}: {e}"))?
+        .read_to_string(&mut xml).map_err(|e| e.to_string())?;
+    Ok(xml)
+}
+
+fn presentation_slides(archive: &mut zip::ZipArchive<File>) -> Result<Vec<String>, String> {
+    let relationships = office_part(archive, "ppt/_rels/presentation.xml.rels")?;
+    let mut reader = XmlReader::from_str(&relationships);
+    let mut targets = BTreeMap::new();
+    loop {
+        match reader.read_event().map_err(|e| e.to_string())? {
+            Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == b"Relationship" => {
+                let (mut id, mut target, mut kind, mut external) = (None, None, None, false);
+                for attribute in tag.attributes() {
+                    let attribute = attribute.map_err(|e| e.to_string())?;
+                    let value = || attribute.decode_and_unescape_value(reader.decoder()).map(|v| v.into_owned()).map_err(|e| e.to_string());
+                    match attribute.key.as_ref() {
+                        b"Id" => id = Some(value()?),
+                        b"Target" => target = Some(value()?),
+                        b"Type" => kind = Some(value()?),
+                        b"TargetMode" => external = value()? == "External",
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(target), Some(kind)) = (id, target, kind) {
+                    if !external && kind.ends_with("/slide") {
+                        targets.insert(id, target);
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    let presentation = office_part(archive, "ppt/presentation.xml")?;
+    let mut reader = XmlReader::from_str(&presentation);
+    let mut in_slide_list = false;
+    let mut slides = Vec::new();
+    loop {
+        match reader.read_event().map_err(|e| e.to_string())? {
+            Event::Start(tag) if tag.local_name().as_ref() == b"sldIdLst" => in_slide_list = true,
+            Event::End(tag) if tag.local_name().as_ref() == b"sldIdLst" => in_slide_list = false,
+            Event::Start(tag) | Event::Empty(tag) if in_slide_list && tag.local_name().as_ref() == b"sldId" => {
+                let mut id = None;
+                for attribute in tag.attributes() {
+                    let attribute = attribute.map_err(|e| e.to_string())?;
+                    if attribute.key.local_name().as_ref() == b"id" && attribute.key.prefix().is_some() {
+                        id = Some(attribute.decode_and_unescape_value(reader.decoder()).map_err(|e| e.to_string())?);
+                        break;
+                    }
+                }
+                let target = id.as_deref().and_then(|id| targets.get(id))
+                    .ok_or("Presentation slide has no internal relationship.")?;
+                let (mut parts, path) = match target.strip_prefix('/') {
+                    Some(path) => (Vec::new(), path),
+                    None => (vec!["ppt"], target.as_str()),
+                };
+                for component in path.split('/') {
+                    match component {
+                        "" | "." => {}
+                        ".." => { parts.pop().ok_or("Presentation slide path escapes the package.")?; }
+                        name => parts.push(name),
+                    }
+                }
+                slides.push(parts.join("/"));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(slides)
+}
+
 fn document_text(root: &Path, path: &Path, side: &str, options: &Value) -> Result<String, String> {
     let extension = path
         .extension()
@@ -1395,40 +1596,27 @@ fn document_text(root: &Path, path: &Path, side: &str, options: &Value) -> Resul
     }
     let file = File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let mut names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string()))
-        .collect();
-    if extension == "docx" {
-        names.retain(|n| n == "word/document.xml");
+    let names = if extension == "docx" {
+        vec!["word/document.xml".to_string()]
     } else {
-        names.retain(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"));
-        names.sort();
-    }
-    if names.is_empty() {
-        return Err("No Word document or presentation slides were found.".into());
-    }
+        presentation_slides(&mut zip)?
+    };
     let mut text = String::new();
     for name in names {
-        let mut file = zip.by_name(&name).map_err(|e| e.to_string())?;
-        let mut xml = String::new();
-        file.read_to_string(&mut xml).map_err(|e| e.to_string())?;
-        let mut reader = quick_xml::Reader::from_str(&xml);
+        let xml = office_part(&mut zip, &name)?;
+        let mut reader = XmlReader::from_str(&xml);
+        let mut in_text = false;
         loop {
-            match reader.read_event() {
-                Ok(quick_xml::events::Event::Text(t)) => {
-                    text.push_str(
-                        &quick_xml::escape::unescape(&t.decode().map_err(|e| e.to_string())?)
-                            .map_err(|e| e.to_string())?,
-                    );
-                    text.push(' ');
-                }
-                Ok(quick_xml::events::Event::End(e))
-                    if e.name().as_ref() == b"w:p" || e.name().as_ref() == b"a:p" =>
-                {
-                    text.push('\n')
-                }
-                Ok(quick_xml::events::Event::Eof) => break,
-                Err(e) => return Err(e.to_string()),
+            match reader.read_event().map_err(|e| e.to_string())? {
+                Event::Start(tag) if tag.local_name().as_ref() == b"t" => in_text = true,
+                Event::End(tag) if tag.local_name().as_ref() == b"t" => in_text = false,
+                Event::End(tag) if tag.local_name().as_ref() == b"p" => text.push('\n'),
+                Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == b"tab" => text.push('\t'),
+                Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == b"br" => text.push('\n'),
+                Event::Text(value) if in_text => text.push_str(&value.decode().map_err(|e| e.to_string())?),
+                Event::CData(value) if in_text => text.push_str(&value.decode().map_err(|e| e.to_string())?),
+                Event::GeneralRef(value) if in_text => append_xml_reference(&mut text, value)?,
+                Event::Eof => break,
                 _ => {}
             }
         }
@@ -1714,10 +1902,7 @@ fn document_structure(root: &Path, path: &Path, password: Option<&str>) -> Resul
         images.push(json!({"name":Path::new(name).file_name().unwrap_or_default().to_string_lossy(),"hash":format!("{:x}",Sha256::digest(&bytes))}));
     }
     if extension == "pptx" {
-        let count = names
-            .iter()
-            .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
-            .count();
+        let count = presentation_slides(&mut archive)?.len();
         return Ok(json!({"kind":"pptx","paragraphs":[],"images":images,"pageCount":count}));
     }
     let mut xml = String::new();
@@ -1749,10 +1934,9 @@ fn document_structure(root: &Path, path: &Path, password: Option<&str>) -> Resul
                 b"w:i" => italic = true,
                 _ => {}
             },
-            Ok(quick_xml::events::Event::Text(t)) if in_run => run_text.push_str(
-                &quick_xml::escape::unescape(&t.decode().map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?,
-            ),
+            Ok(Event::Text(value)) if in_run => run_text.push_str(&value.decode().map_err(|e| e.to_string())?),
+            Ok(Event::CData(value)) if in_run => run_text.push_str(&value.decode().map_err(|e| e.to_string())?),
+            Ok(Event::GeneralRef(value)) if in_run => append_xml_reference(&mut run_text, value)?,
             Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
                 b"w:r" => {
                     runs.push(json!({"text":run_text,"bold":bold,"italic":italic,"color":null,"font":null,"size":null}));
@@ -2047,29 +2231,34 @@ fn pdf_export(root: &Path, request: &Value, destination: &str) -> Result<(), Str
         content::{Content, Operation},
         dictionary, Document, Object, Stream,
     };
-    let mut lines = Vec::new();
-    lines.push(field(request, "title").to_string());
-    lines.push(String::new());
+    use crate::pdf_text::{Character, PdfText};
+
+    let mut text = PdfText::new()?;
+    let mut lines: Vec<(Vec<Character>, Vec<Character>)> = Vec::new();
+    let mut add_line = |text: &mut PdfText, line: &str| -> Result<(), String> {
+        for line in line.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            lines.extend(text.wrap(line, 515)?.into_iter().map(|line| (line, Vec::new())));
+        }
+        Ok(())
+    };
+    add_line(&mut text, field(request, "title"))?;
+    add_line(&mut text, "")?;
     match field(request, "layout") {
         "side" => {
-            let left: Vec<&str> = field(request, "leftText").lines().collect();
-            let right: Vec<&str> = field(request, "rightText").lines().collect();
-            lines.push("ORIGINAL                                      CHANGED".into());
-            for i in 0..left.len().max(right.len()) {
-                lines.push(format!(
-                    "{:<55} {}",
-                    left.get(i)
-                        .unwrap_or(&"")
-                        .chars()
-                        .take(52)
-                        .collect::<String>(),
-                    right
-                        .get(i)
-                        .unwrap_or(&"")
-                        .chars()
-                        .take(52)
-                        .collect::<String>()
-                ));
+            lines.push((text.wrap("ORIGINAL", 250)?.remove(0), text.wrap("CHANGED", 250)?.remove(0)));
+            let left = field(request, "leftText").replace("\r\n", "\n").replace('\r', "\n");
+            let right = field(request, "rightText").replace("\r\n", "\n").replace('\r', "\n");
+            let mut left = left.split('\n');
+            let mut right = right.split('\n');
+            loop {
+                let left_line = left.next();
+                let right_line = right.next();
+                if left_line.is_none() && right_line.is_none() { break; }
+                let mut a = text.wrap(left_line.unwrap_or(""), 250)?.into_iter();
+                let mut b = text.wrap(right_line.unwrap_or(""), 250)?.into_iter();
+                for _ in 0..a.len().max(b.len()) {
+                    lines.push((a.next().unwrap_or_default(), b.next().unwrap_or_default()));
+                }
             }
         }
         "redline" => {
@@ -2081,7 +2270,7 @@ fn pdf_export(root: &Path, request: &Value, destination: &str) -> Result<(), Str
                         _ => "  ",
                     };
                     for line in field(chunk, "text").lines() {
-                        lines.push(format!("{}{}", prefix, line));
+                        add_line(&mut text, &format!("{prefix}{line}"))?;
                     }
                 }
             }
@@ -2089,14 +2278,14 @@ fn pdf_export(root: &Path, request: &Value, destination: &str) -> Result<(), Str
         _ => {
             if let Some(values) = request["lines"].as_array() {
                 for value in values {
-                    lines.push(value.as_str().unwrap_or("").to_string());
+                    add_line(&mut text, value.as_str().unwrap_or(""))?;
                 }
             }
         }
     }
     let mut doc = Document::with_version("1.5");
-    let font =
-        doc.add_object(dictionary! {"Type"=>"Font","Subtype"=>"Type1","BaseFont"=>"Courier"});
+    let fonts = text.embed(&mut doc)?;
+    let fonts = doc.add_object(fonts);
     let pages_id = doc.new_object_id();
     let mut page_ids = Vec::new();
     if request["imageView"].is_object() {
@@ -2148,29 +2337,18 @@ fn pdf_export(root: &Path, request: &Value, destination: &str) -> Result<(), Str
         page_ids.push(page);
     }
     for page_lines in lines.chunks(55) {
-        let mut operations = vec![
-            Operation::new("BT", vec![]),
-            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), Object::Integer(9)]),
-            Operation::new("Td", vec![Object::Integer(40), Object::Integer(800)]),
-        ];
-        for line in page_lines {
-            let ascii = line
-                .chars()
-                .map(|c| if c.is_ascii() { c } else { '?' })
-                .collect::<String>();
-            operations.push(Operation::new("Tj", vec![Object::string_literal(ascii)]));
-            operations.push(Operation::new(
-                "Td",
-                vec![Object::Integer(0), Object::Integer(-13)],
-            ));
+        let mut operations = Vec::new();
+        for (index, (left, right)) in page_lines.iter().enumerate() {
+            let y = 800 - index as i64 * 13;
+            PdfText::draw(&mut operations, left, 40, y);
+            PdfText::draw(&mut operations, right, 305, y);
         }
-        operations.push(Operation::new("ET", vec![]));
         let content = doc.add_object(Stream::new(
             dictionary! {},
             Content { operations }.encode().map_err(|e| e.to_string())?,
         ));
         let page=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages_id,"MediaBox"=>vec![0.into(),0.into(),595.into(),842.into()],
-            "Contents"=>content,"Resources"=>dictionary!{"Font"=>dictionary!{"F1"=>font}}});
+            "Contents"=>content,"Resources"=>dictionary!{"Font"=>fonts}});
         page_ids.push(page);
     }
     doc.objects.insert(pages_id,lopdf::Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>page_ids.iter().map(|id|Object::Reference(*id)).collect::<Vec<_>>(),"Count"=>page_ids.len() as i64}));
@@ -2179,4 +2357,147 @@ fn pdf_export(root: &Path, request: &Value, destination: &str) -> Result<(), Str
     doc.compress();
     doc.save(destination).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+
+    struct FixtureDir(PathBuf);
+
+    impl FixtureDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("ndc-fixture-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn compare_files(root: &Path, kind: &str, left: &Path, right: &Path, options: Value) -> Value {
+        run(
+            &json!({"type":kind, "left":{"path":left}, "right":{"path":right}, "options":options}),
+            root, &AtomicBool::new(false), |_| {}, |_| {},
+        ).unwrap()
+    }
+
+    fn write_package(path: &Path, entries: &[(&str, &str)]) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, xml) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn docx_preserves_entities_in_text_and_structure() {
+        let dir = FixtureDir::new();
+        let left = dir.path().join("before.docx");
+        let right = dir.path().join("after.docx");
+        for (path, entity) in [(&left, "&amp;"), (&right, "&#60;")] {
+            let xml = format!("<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main'><w:body><w:p><w:r><w:t>A{entity}</w:t></w:r><w:r><w:t>B</w:t></w:r></w:p></w:body></w:document>");
+            write_package(path, &[("word/document.xml", &xml)]);
+        }
+        let result = compare_files(dir.path(), "documents", &left, &right, json!({}));
+        assert_ne!(result["count"], 0);
+        assert_eq!(result["leftText"], "A&B\n\n");
+        assert_eq!(result["rightStructure"]["paragraphs"][0]["text"], "A<B");
+    }
+
+    #[test]
+    fn pptx_uses_slide_relationships_in_presentation_order() {
+        let dir = FixtureDir::new();
+        let left = dir.path().join("before.pptx");
+        let right = dir.path().join("after.pptx");
+        for (path, order) in [(&left, ["a", "b"]), (&right, ["b", "a"])] {
+            let presentation = format!("<p:presentation xmlns:p='http://schemas.openxmlformats.org/presentationml/2006/main' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><p:sldIdLst><p:sldId id='256' r:id='{}'/><p:sldId id='257' r:id='{}'/></p:sldIdLst></p:presentation>", order[0], order[1]);
+            write_package(path, &[
+                ("ppt/presentation.xml", &presentation),
+                ("ppt/_rels/presentation.xml.rels", "<Relationships><Relationship Id='a' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='slides/slide2.xml'/><Relationship Id='b' Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide' Target='/ppt/slides/slide10.xml'/></Relationships>"),
+                ("ppt/slides/slide2.xml", "<p:sld><a:p><a:r><a:t>First</a:t></a:r></a:p></p:sld>"),
+                ("ppt/slides/slide10.xml", "<p:sld><a:p><a:r><a:t>Second</a:t></a:r></a:p></p:sld>"),
+            ]);
+        }
+        let result = compare_files(dir.path(), "documents", &left, &right, json!({}));
+        assert!(result["leftText"].as_str().unwrap().starts_with("First"));
+        assert!(result["rightText"].as_str().unwrap().starts_with("Second"));
+        assert_ne!(result["count"], 0);
+        assert_eq!(result["rightStructure"]["pageCount"], 2);
+    }
+
+    #[test]
+    fn xlsx_reports_original_coordinates_on_both_sides() {
+        let dir = FixtureDir::new();
+        let left = dir.path().join("before.xlsx");
+        let right = dir.path().join("after.xlsx");
+        for (path, row, column, value) in [(&left, 4, 2, "before"), (&right, 6, 4, "after")] {
+            let mut workbook = rust_xlsxwriter::Workbook::new();
+            let sheet = workbook.add_worksheet();
+            sheet.write_string(row, column, "Header").unwrap();
+            sheet.write_string(row + 1, column, value).unwrap();
+            workbook.save(path).unwrap();
+        }
+        let result = compare_files(dir.path(), "excel", &left, &right, json!({}));
+        assert_eq!(result["count"], 1);
+        let change = &result["changed"][0];
+        assert_eq!(change["leftRow"], 6);
+        assert_eq!(change["leftColumn"], 2);
+        assert_eq!(change["rightRow"], 8);
+        assert_eq!(change["rightColumn"], 4);
+    }
+
+    #[test]
+    fn text_comparison_and_editor_share_bom_handling() {
+        let dir = FixtureDir::new();
+        let path = dir.path().join("original.txt");
+        let bytes = b"\xef\xbb\xbfhead\r\nline";
+        fs::write(&path, bytes).unwrap();
+        let input = read_input(&json!({"path":path})).unwrap();
+        assert_eq!(input, crate::preview_text(bytes).unwrap());
+        let result = text_result(input, "head\nchanged".into(), &json!({}), &AtomicBool::new(false)).unwrap();
+        assert_eq!(result["chunks"][1]["leftOffset"], 5);
+    }
+
+    #[test]
+    fn folder_comparison_includes_paths_beyond_64_levels() {
+        let dir = FixtureDir::new();
+        let left = dir.path().join("before");
+        let right = dir.path().join("after");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let deep = (0..66).fold(right.clone(), |path, _| path.join("a"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("change.txt"), "added").unwrap();
+        let result = compare_files(dir.path(), "folders", &left, &right, json!({}));
+        assert!(result["entries"].as_array().unwrap().iter().any(|entry| {
+            field(entry, "relative").ends_with("/change.txt") && entry["status"] == "added"
+        }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn side_by_side_pdf_contains_unicode_and_the_end_of_wrapped_lines() {
+        let dir = FixtureDir::new();
+        let output = dir.path().join("report.pdf");
+        let long = format!("{}SLUTTEN", "x".repeat(210));
+        pdf_export(dir.path(), &json!({
+            "title":"Øystein", "layout":"side", "leftText":long, "rightText":"Æøå"
+        }), output.to_str().unwrap()).unwrap();
+        let document = lopdf::Document::load(output).unwrap();
+        let contents = document.extract_text(&[1]).unwrap();
+        assert!(contents.contains("Øystein"), "{contents}");
+        assert!(contents.contains("Æøå"), "{contents}");
+        assert!(contents.contains("SLUTTEN"), "{contents}");
+        assert_eq!(contents.matches('x').count(), 210);
+    }
 }

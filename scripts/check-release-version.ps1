@@ -37,16 +37,6 @@ do {
             $alreadyReleased = $true
             break
         }
-        # Releases made before version-based tags used a commit SHA as their tag.
-        if ($releaseTag -cmatch '^commit-[0-9a-f]{40}$') {
-            $spec = '{0}:package.json' -f $releaseTag
-            $legacyPackage = git show $spec | Out-String | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0) { throw "Cannot read package.json for release $releaseTag" }
-            if ([string]$legacyPackage.version -ceq $version) {
-                $alreadyReleased = $true
-                break
-            }
-        }
     }
     $page++
 } while (!$alreadyReleased -and $batch.Count -eq 100)

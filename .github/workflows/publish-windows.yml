@@ -1,77 +1,78 @@
-name: Build and publish Windows app
+name: Verify and publish Windows app
 
 on:
+  pull_request:
   push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: publish-windows
+  group: windows-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  publish:
+  verify:
     runs-on: windows-latest
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+      tag: ${{ steps.release.outputs.tag }}
+      previous_tag: ${{ steps.release.outputs.previous_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          persist-credentials: true
+          persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Set up Rust
+        run: rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri
+      - name: Check and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm.cmd ci
+          npm.cmd run check
+          node --test tests/inputs.test.mjs
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Check package version against releases
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         id: release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           & 'scripts/check-release-version.ps1' -Repository 'Norway174/Norways-Diff-Checker' -OutputPath $env:GITHUB_OUTPUT
-      - uses: actions/setup-node@v4
-        if: steps.release.outputs.publish == 'true'
-        with:
-          node-version: '22'
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.release.outputs.publish == 'true'
-      - uses: Swatinem/rust-cache@v2
-        if: steps.release.outputs.publish == 'true'
-        with:
-          workspaces: src-tauri
       - name: Install NSIS
         if: steps.release.outputs.publish == 'true'
         shell: pwsh
         run: choco install nsis --no-progress -y
-      - name: Build portable app
-        if: steps.release.outputs.publish == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:NDC_BUILD_COMMIT = $env:GITHUB_SHA
-          npm ci
-          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
-          npm run check
-          if ($LASTEXITCODE -ne 0) { throw 'Checks failed' }
-          npm run build:portable
-          if ($LASTEXITCODE -ne 0) { throw 'Portable build failed' }
-      - name: Package and publish
+      - name: Package Windows release
         if: steps.release.outputs.publish == 'true'
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
-          PREVIOUS_RELEASE_TAG: ${{ steps.release.outputs.previous_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $commit = $env:GITHUB_SHA.ToLowerInvariant()
-          $repo = 'Norway174/Norways-Diff-Checker'
+          $env:NDC_BUILD_COMMIT = $commit
+          npm.cmd run build:portable
           $tag = $env:RELEASE_TAG
           $version = (Get-Content 'package.json' -Raw | ConvertFrom-Json).version
           $assetVersion = if ($tag -ceq "v$version") { $version } else { $tag }
           $work = Join-Path $env:RUNNER_TEMP 'ndc-publish'
           $portable = Join-Path $work 'portable'
           New-Item -ItemType Directory -Path (Join-Path $portable 'licenses') -Force | Out-Null
-          Copy-Item 'src-tauri/target/release/norways-diff-checker.exe' (Join-Path $portable 'norways-diff-checker.exe')
+          $exe = (Resolve-Path 'src-tauri/target/release/norways-diff-checker.exe').Path
+          Copy-Item -LiteralPath $exe (Join-Path $portable 'norways-diff-checker.exe')
           Copy-Item 'src-tauri/binaries/PDFIUM-LICENSE' (Join-Path $portable 'licenses/PDFIUM-LICENSE')
           Copy-Item 'src-tauri/models/LICENSE.md' (Join-Path $portable 'licenses/OCR-LICENSE.md')
           $zip = Join-Path $work "NorwaysDiffChecker-$assetVersion-Portable.zip"
@@ -80,10 +81,51 @@ jobs:
           if (!$nsis) { $nsis = 'C:\Program Files (x86)\NSIS\makensis.exe' }
           if (!(Test-Path -LiteralPath $nsis)) { throw 'NSIS compiler not found' }
           $installer = Join-Path $work "NorwaysDiffChecker-$assetVersion-Installer.exe"
-          & $nsis "/DAPP_COMMIT=$commit" "/DAPP_VERSION=$version" "/DPORTABLE_DIR=$portable" "/DOUTPUT=$installer" 'installer/Installer.nsi'
+          & $nsis "/DAPP_COMMIT=$commit" "/DAPP_VERSION=$version" "/DAPP_EXE=$exe" "/DOUTPUT=$installer" 'installer/Installer.nsi'
           if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.release.outputs.publish == 'true'
+        with:
+          name: windows-release
+          path: |
+            ${{ runner.temp }}/ndc-publish/NorwaysDiffChecker-*-Installer.exe
+            ${{ runner.temp }}/ndc-publish/NorwaysDiffChecker-*-Portable.zip
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.publish == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/ndc-publish
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          PREVIOUS_RELEASE_TAG: ${{ needs.verify.outputs.previous_tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $commit = $env:GITHUB_SHA.ToLowerInvariant()
+          $repo = 'Norway174/Norways-Diff-Checker'
           $head = ((git ls-remote origin refs/heads/main) -split '\s+')[0]
-          if ($LASTEXITCODE -ne 0 -or $head -ne $commit) { Write-Host 'A newer source commit exists; skipping this publication.'; exit 0 }
+          if ($head -ne $commit) { Write-Host 'A newer source commit exists; skipping this publication.'; exit 0 }
+          $version = (Get-Content 'package.json' -Raw | ConvertFrom-Json).version
+          $tag = $env:RELEASE_TAG
+          $assetVersion = if ($tag -ceq "v$version") { $version } else { $tag }
+          $work = Join-Path $env:RUNNER_TEMP 'ndc-publish'
+          $zip = Join-Path $work "NorwaysDiffChecker-$assetVersion-Portable.zip"
+          $installer = Join-Path $work "NorwaysDiffChecker-$assetVersion-Installer.exe"
           $notes = Join-Path $work 'release-notes.md'
           & 'scripts/write-release-notes.ps1' -Repository $repo -HeadCommit $commit -PreviousTag $env:PREVIOUS_RELEASE_TAG -AssetVersion $assetVersion -OutputPath $notes
           if ($LASTEXITCODE -ne 0) { throw 'Could not generate release notes' }

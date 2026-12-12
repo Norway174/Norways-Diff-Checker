@@ -5,8 +5,7 @@ use std::sync::Mutex;
 pub struct SnapshotDir(PathBuf);
 
 impl SnapshotDir {
-    fn new() -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!("ndc-{}", uuid::Uuid::new_v4()));
+    fn new(path: PathBuf) -> Result<Self, String> {
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
         Ok(Self(path))
     }
@@ -73,11 +72,12 @@ fn pasted_text(text: String) -> Result<Source, String> {
 
 fn snapshot(
     dir: &Mutex<Option<SnapshotDir>>,
+    path: &Path,
     image: arboard::ImageData<'_>,
 ) -> Result<Source, String> {
     let mut session = dir.lock().unwrap();
     if session.is_none() {
-        *session = Some(SnapshotDir::new()?);
+        *session = Some(SnapshotDir::new(path.to_owned())?);
     }
     let id = uuid::Uuid::new_v4().to_string();
     let path = session.as_ref().unwrap().0.join(format!("{id}.png"));
@@ -96,7 +96,7 @@ fn snapshot(
     Ok(Source::Inline(input))
 }
 
-pub fn paste(dir: &Mutex<Option<SnapshotDir>>) -> Result<Source, String> {
+pub fn paste(dir: &Mutex<Option<SnapshotDir>>, path: &Path) -> Result<Source, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     if let Ok(paths) = clipboard.get().file_list() {
         if !paths.is_empty() {
@@ -104,7 +104,7 @@ pub fn paste(dir: &Mutex<Option<SnapshotDir>>) -> Result<Source, String> {
         }
     }
     if let Ok(image) = clipboard.get_image() {
-        return snapshot(dir, image);
+        return snapshot(dir, path, image);
     }
     let text = clipboard
         .get_text()
@@ -115,6 +115,10 @@ pub fn paste(dir: &Mutex<Option<SnapshotDir>>) -> Result<Source, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_path() -> PathBuf {
+        std::env::temp_dir().join(format!("ndc-input-test-{}", uuid::Uuid::new_v4()))
+    }
 
     #[test]
     fn mixed_text_is_preserved() {
@@ -128,7 +132,7 @@ mod tests {
 
     #[test]
     fn quoted_paths_and_urls() {
-        let dir = SnapshotDir::new().unwrap();
+        let dir = SnapshotDir::new(scratch_path()).unwrap();
         let first = dir.0.join("a b");
         let second = dir.0.join("c d");
         let raw = format!(
@@ -144,7 +148,7 @@ mod tests {
 
     #[test]
     fn arguments_skip_missing_paths_and_keep_existing_paths_in_order() {
-        let dir = SnapshotDir::new().unwrap();
+        let dir = SnapshotDir::new(scratch_path()).unwrap();
         let cwd = &dir.0;
         let file = cwd.join("first file");
         let folder = cwd.join("second");
@@ -159,7 +163,7 @@ mod tests {
 
     #[test]
     fn pasted_folder_paths_run_a_real_scan() {
-        let root = SnapshotDir::new().unwrap();
+        let root = SnapshotDir::new(scratch_path()).unwrap();
         let left = root.0.join("before");
         let right = root.0.join("after");
         std::fs::create_dir(&left).unwrap();
@@ -189,9 +193,11 @@ mod tests {
     #[test]
     fn snapshot_round_trip_and_cleanup() {
         let dir = Mutex::new(None);
+        let snapshot_dir = scratch_path();
         let pixels = vec![1, 2, 3, 4];
         let Source::Inline(input) = snapshot(
             &dir,
+            &snapshot_dir,
             arboard::ImageData {
                 width: 1,
                 height: 1,
@@ -204,6 +210,7 @@ mod tests {
         let path = Path::new(input["path"].as_str().unwrap());
         assert_eq!(input["temporary"], true);
         assert_eq!(image::open(path).unwrap().to_rgba8().into_raw(), pixels);
+        std::fs::create_dir_all(path.parent().unwrap().join("cache/comparison-assets")).unwrap();
         let result = crate::compare::run(&json!({"id": uuid::Uuid::new_v4().to_string(), "type":"images", "left":input, "right":input}), path.parent().unwrap(), &std::sync::atomic::AtomicBool::new(false), |_| {}, |_| {}).unwrap();
         assert_eq!(result["changed"], 0);
         drop(dir);

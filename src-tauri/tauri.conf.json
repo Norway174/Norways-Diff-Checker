@@ -10,7 +10,20 @@
     "frontendDist": "../dist-ui"
   },
   "app": {
-    "security": { "csp": null },
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "connect-src": "'self' ipc: http://ipc.localhost",
+        "img-src": "'self' data: blob: ndc-asset: http://ndc-asset.localhost",
+        "font-src": "'self'",
+        "frame-ancestors": "'none'",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "form-action": "'none'"
+      }
+    },
     "windows": [{
       "label": "main",
       "title": "Norways Diff Checker",

@@ -503,7 +503,7 @@ function Settings({ prefs, appDataPath, contextMenuInstalled, contextMenuBusy, i
         </>}
         {(selectedCategory === 'all' || selectedCategory === 'history') && <><div className="settings-section-head"><span className="settings-section-icon"><MaterialIcon name="history" /></span><div><h2>History</h2><p>Choose how many recent files appear on Welcome and in comparison dropdowns.</p></div></div>
           <div className="settings-group"><div className="settings-group-title">Recent files</div><label className="settings-number"><span><strong>Files to show</strong><small>Set to 0 to hide recent files everywhere.</small></span><ScrubbableNumber min={0} max={50} value={prefs.recentCompareLimit} onChange={recentCompareLimit => {
-            const next = { ...prefs, recentCompareLimit, recentCompares: prefs.recentCompares.slice(0, recentCompareLimit) };
+            const next = { ...prefs, recentCompareLimit };
             onPrefs(next);
             void savePreferences({ recentCompareLimit });
           }} /></label></div>
@@ -1303,7 +1303,12 @@ function ExcelView({ tab, onOption }: { tab: CompareTab; onOption: (patch: Parti
   return <div className="excel-view">
     <div className="sheet-selectors"><label>Original sheet <select value={result.leftName} onChange={event => onOption({ leftSheet: event.target.value })}>{result.leftSheets.map((name: string) => <option key={name}>{name}</option>)}</select></label>
       <label>Changed sheet <select value={result.rightName} onChange={event => onOption({ rightSheet: event.target.value })}>{result.rightSheets.map((name: string) => <option key={name}>{name}</option>)}</select></label>
-      <label>Sort by <select value={tab.options.sortColumn} onChange={event => onOption({ sortColumn: event.target.value })}><option value="">Original order</option>{Array.from({ length: Math.min(colCount, 26) }, (_, col) => <option key={col} value={spreadsheetColumn(col)}>{spreadsheetColumn(col)}</option>)}</select></label><span>{result.count} changed cells</span></div>
+      <label>Sort by <select value={tab.options.sortColumn} onChange={event => onOption({ sortColumn: event.target.value })}><option value="">Original order</option>{Array.from({ length: Math.min(colCount, 26) }, (_, col) => {
+         const position = result.columnPositions[col];
+         const left = position?.left == null ? '—' : spreadsheetColumn(position.left);
+         const right = position?.right == null ? '—' : spreadsheetColumn(position.right);
+         return <option key={col} value={spreadsheetColumn(col)}>{left === right ? left : left + ' → ' + right}</option>;
+       })}</select></label><span>{result.count} changed cells</span></div>
     {pageCount > 1 && <div className="diff-pager"><button disabled={page === 0} onClick={() => setPage(value => value - 1)}>Previous rows</button><span>{page + 1} of {pageCount}</span><button disabled={page >= pageCount - 1} onClick={() => setPage(value => value + 1)}>Next rows</button></div>}
     {tab.options.view === 'details' ? <div className="details-grid"><pre>{JSON.stringify({ file: tab.left?.name, sheets: result.leftSheets, rows: result.leftRows.length, size: tab.left?.size }, null, 2)}</pre><pre>{JSON.stringify({ file: tab.right?.name, sheets: result.rightSheets, rows: result.rightRows.length, size: tab.right?.size }, null, 2)}</pre></div>
       : tab.options.view === 'redline' ? changes : <><div className="sheet-panes">{grid('left')}{grid('right')}</div>{tab.options.view === 'four' && changes}</>}
@@ -1416,7 +1421,7 @@ function App() {
   const checkingUpdate = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsQuery, setSettingsQuery] = useState('');
-  const [prefs, setPrefs] = useState<Preferences>({ restoreTabs: false, recentCompareLimit: 10, recentCompares: [] });
+  const [prefs, setPrefs] = useState<Preferences>({ restoreTabs: false, recentCompareLimit: 10 });
   const prefsRef = useRef(prefs);
   const [contextMenuInstalled, setContextMenuInstalled] = useState<boolean | null>(null);
   const [contextMenuBusy, setContextMenuBusy] = useState(false);
@@ -1562,7 +1567,6 @@ function App() {
         const scan = tab.type === 'images' ? { at: new Date().toISOString(), count: event.result.count, changed: event.result.changed, options: tab.options } : null;
         startTransition(() => patchTab(tab.id, { result: event.result, preparedImages: undefined, busy: false, progress: 100, phase: 'Complete', error: undefined, jobId: undefined,
           ...(scan ? { scans: [...(tab.scans || []), scan].slice(-50) } : {}) }));
-        if (tab.left?.path && tab.right?.path) void window.api.getSettings().then(value => { prefsRef.current = value; setPrefs(value); });
       }
       if (event.kind === 'error') patchTab(tab.id, { preparedImages: undefined, busy: false, error: event.error || 'Comparison failed.', jobId: undefined, dependencyError: event.code === 'LIBREOFFICE_REQUIRED' ? 'libreoffice' : event.code === 'PDFIUM_REQUIRED' ? 'pdfium' : event.code === 'OCR_REQUIRED' ? 'ocr' : undefined });
       if (event.kind === 'cancelled') patchTab(tab.id, { preparedImages: undefined, busy: false, progress: 0, phase: '', jobId: undefined });

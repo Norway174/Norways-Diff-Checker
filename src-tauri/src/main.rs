@@ -2,6 +2,7 @@
 
 mod compare;
 mod inputs;
+mod pdf_text;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -45,60 +46,14 @@ struct UpdateDownload {
 
 const SETTINGS_FILE: &str = "preferences.json";
 
-fn select_data_root(
-    exe: Option<&Path>,
-    registry_root: Option<PathBuf>,
-    default_root: PathBuf,
-) -> PathBuf {
-    let exe_folder = exe.and_then(Path::parent);
-    if let Some(folder) = exe_folder {
-        if folder.join(SETTINGS_FILE).is_file() {
-            return folder.to_path_buf();
-        }
-        if let Some(parent) = folder.parent() {
-            if parent.join(SETTINGS_FILE).is_file() {
-                return parent.to_path_buf();
-            }
-        }
-    }
-    if let Some(root) = registry_root {
-        return root;
-    }
-    if default_root.join(SETTINGS_FILE).is_file() {
-        return default_root;
-    }
-    exe_folder.map(Path::to_path_buf).unwrap_or(default_root)
-}
-
 #[cfg(windows)]
 fn registry_install_root() -> Option<PathBuf> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
-    let software = RegKey::predef(HKEY_CURRENT_USER);
-    if let Ok(key) = software.open_subkey(r"Software\NorwaysDiffChecker") {
-        if let Ok(path) = key.get_value::<String, _>("AppPath") {
-            if !path.trim().is_empty() {
-                let mut root = PathBuf::from(path);
-                if root
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("app"))
-                {
-                    root.pop();
-                }
-                return Some(root);
-            }
-        }
-        // DataPath was written by installers before 0.1.4.
-        if let Ok(path) = key.get_value::<String, _>("DataPath") {
-            if !path.trim().is_empty() {
-                return Some(PathBuf::from(path));
-            }
-        }
-    }
-    software
-        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\NorwaysDiffChecker")
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\NorwaysDiffChecker")
         .ok()
-        .and_then(|key| key.get_value::<String, _>("InstallLocation").ok())
+        .and_then(|key| key.get_value::<String, _>("AppPath").ok())
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
 }
@@ -109,33 +64,18 @@ fn registry_install_root() -> Option<PathBuf> {
 }
 
 fn data_root() -> PathBuf {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir());
-    #[cfg(not(windows))]
-    let base = std::env::temp_dir();
-    let exe = std::env::current_exe().ok();
-    select_data_root(
-        exe.as_deref(),
-        registry_install_root(),
-        base.join("NorwaysDiffChecker"),
-    )
+    std::env::current_exe().ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("NorwaysDiffChecker"))
 }
 
 fn installed_copy() -> bool {
-    let Some(root) = registry_install_root() else {
-        return false;
-    };
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    [
-        root.join("norways-diff-checker.exe"),
-        root.join("app/norways-diff-checker.exe"),
-    ]
-    .iter()
-    .any(|candidate| paths_equal(candidate, &exe))
+    match (registry_install_root(), std::env::current_exe()) {
+        (Some(root), Ok(exe)) => paths_equal(&root.join("norways-diff-checker.exe"), &exe),
+        _ => false,
+    }
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {
@@ -149,75 +89,6 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     #[cfg(not(windows))]
     {
         left == right
-    }
-}
-
-#[cfg(test)]
-mod data_root_tests {
-    use super::*;
-
-    fn test_root() -> PathBuf {
-        std::env::temp_dir().join(format!("ndc-data-root-test-{}", uuid::Uuid::new_v4()))
-    }
-
-    #[test]
-    fn settings_beside_executable_win_over_every_fallback() {
-        let root = test_root();
-        let exe_dir = root.join("portable");
-        let registry = root.join("registered");
-        let default = root.join("default");
-        fs::create_dir_all(&exe_dir).unwrap();
-        fs::write(exe_dir.join(SETTINGS_FILE), b"{}").unwrap();
-        assert_eq!(
-            select_data_root(Some(&exe_dir.join("app.exe")), Some(registry), default),
-            exe_dir
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn parent_settings_are_found_from_app_subfolder() {
-        let root = test_root();
-        let app = root.join("NorwaysDiffChecker/app");
-        fs::create_dir_all(&app).unwrap();
-        fs::write(root.join("NorwaysDiffChecker").join(SETTINGS_FILE), b"{}").unwrap();
-        assert_eq!(
-            select_data_root(Some(&app.join("app.exe")), None, root.join("default")),
-            root.join("NorwaysDiffChecker")
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn registry_precedes_existing_default_settings() {
-        let root = test_root();
-        let exe_dir = root.join("portable");
-        let registry = root.join("registered");
-        let default = root.join("default");
-        fs::create_dir_all(&exe_dir).unwrap();
-        fs::create_dir_all(&default).unwrap();
-        fs::write(default.join(SETTINGS_FILE), b"{}").unwrap();
-        assert_eq!(
-            select_data_root(
-                Some(&exe_dir.join("app.exe")),
-                Some(registry.clone()),
-                default
-            ),
-            registry
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn unused_portable_copy_falls_back_to_its_own_folder() {
-        let root = test_root();
-        let exe_dir = root.join("portable");
-        fs::create_dir_all(&exe_dir).unwrap();
-        assert_eq!(
-            select_data_root(Some(&exe_dir.join("app.exe")), None, root.join("default")),
-            exe_dir
-        );
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -404,8 +275,15 @@ fn start_update(
         operation.launching = true;
     }
     let _ = app.emit("update-download-progress", json!({"version":expected_version,"phase":"Starting installer","receivedBytes":0,"totalBytes":0,"percent":100}));
+    launch_update_helper(&installer, string(&manifest, "commit"), true)?;
+    drop(slot);
+    app.exit(0);
+    Ok(())
+}
+
+fn launch_update_helper(installer: &Path, commit: &str, reopen: bool) -> Result<(), String> {
     use base64::Engine as _;
-    let script: Vec<u8> = include_str!("../../installer/update-now.ps1")
+    let script: Vec<u8> = include_str!("../../installer/apply-update.ps1")
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
@@ -416,18 +294,17 @@ fn start_update(
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     Command::new(powershell)
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-        .env("NDC_UPDATE_INSTALLER", &installer)
+        .env("NDC_UPDATE_INSTALLER", installer)
         .env("NDC_UPDATE_PARENT", std::process::id().to_string())
-        .env("NDC_UPDATE_COMMIT", string(&manifest, "commit"))
+        .env("NDC_UPDATE_COMMIT", commit)
+        .env("NDC_UPDATE_REOPEN", if reopen { "1" } else { "0" })
         .creation_flags_hidden()
         .spawn()
         .map_err(|e| format!("Could not start the update helper: {e}"))?;
-    drop(slot);
-    app.exit(0);
     Ok(())
 }
 fn update_on_close(expected_commit: &str) -> Result<(), String> {
-    if expected_commit.len() != 40 || !expected_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !installed_copy() || expected_commit.len() != 40 || !expected_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Invalid scheduled update.".into());
     }
     let manifest = update_manifest()?;
@@ -435,12 +312,7 @@ fn update_on_close(expected_commit: &str) -> Result<(), String> {
         return Err("The scheduled update changed.".into());
     }
     let installer = download_update(&data_root(), &manifest, |_, _, _| Ok(()))?;
-    Command::new(installer)
-        .args(["/UPDATE", "/S", "/NOLAUNCH"])
-        .creation_flags_hidden()
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    launch_update_helper(&installer, expected_commit, false)
 }
 
 fn settings_path(state: &State) -> PathBuf {
@@ -450,7 +322,6 @@ fn clean_settings(raw: Value) -> Value {
     let mut value = json!({
         "restoreTabs": raw.get("restoreTabs").and_then(Value::as_bool).unwrap_or(false),
         "recentCompareLimit": raw.get("recentCompareLimit").and_then(Value::as_u64).unwrap_or(10).min(50),
-        "recentCompares": raw.get("recentCompares").and_then(Value::as_array).cloned().unwrap_or_default(),
         "fileHistory": raw.get("fileHistory").and_then(Value::as_array).map(|items| items.iter().take(100).cloned().collect::<Vec<_>>()).unwrap_or_default(),
         "tabs": raw.get("tabs").and_then(Value::as_array).cloned().unwrap_or_default(),
     });
@@ -552,8 +423,12 @@ fn read_preview_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
 fn preview_text(bytes: &[u8]) -> Result<&str, String> {
-    let text = std::str::from_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+    let text = std::str::from_utf8(strip_utf8_bom(bytes))
         .map_err(|_| "The text editor supports UTF-8 files only.")?;
     if text.contains('\0') { return Err("This file contains binary data and cannot be edited as text.".into()); }
     Ok(text)
@@ -626,43 +501,23 @@ fn merge_file_history(inputs: &[Value], previous: &[Value]) -> Vec<Value> {
         .take(100).cloned().collect()
 }
 
-fn file_history_paths(settings: &Value) -> impl Iterator<Item = &str> {
-    settings["fileHistory"].as_array().into_iter().flatten().filter_map(|input| input["path"].as_str())
-        .chain(settings["recentCompares"].as_array().into_iter().flatten().flat_map(|pair| {
-            [pair["left"].as_str(), pair["right"].as_str()].into_iter().flatten()
-        }))
-}
-
 fn list_file_history(settings: &Value) -> Vec<Value> {
     let mut seen = std::collections::HashSet::new();
-    file_history_paths(settings).filter_map(|path| describe_one(Path::new(path)).ok())
+    settings["fileHistory"].as_array().into_iter().flatten()
+        .filter_map(|input| input["path"].as_str())
+        .filter_map(|path| describe_one(Path::new(path)).ok())
         .filter(|input| input["path"].as_str().is_some_and(|path| seen.insert(path.to_owned())))
         .take(100).collect()
 }
 
 fn forget_file_history(settings: &mut Value, path: &str) {
     let canonical = Path::new(path).canonicalize().ok();
-    // Use the same identity as the displayed row, even for paths saved in older formats.
-    let matches = |stored: &str| stored == path || canonical.as_ref().is_some_and(|target| {
-        Path::new(stored).canonicalize().is_ok_and(|stored| &stored == target)
-    });
-    let mut other_files = Vec::new();
-    if let Some(pairs) = settings["recentCompares"].as_array_mut() {
-        pairs.retain(|pair| {
-            let sides = [pair["left"].as_str(), pair["right"].as_str()];
-            let removed = sides.map(|side| side.is_some_and(matches));
-            if !removed[0] && !removed[1] { return true; }
-            for (side, removed) in sides.into_iter().zip(removed) {
-                if let Some(other) = side.filter(|_| !removed) {
-                    other_files.push(json!({"path": other}));
-                }
-            }
-            false
-        });
-    }
     if let Some(files) = settings["fileHistory"].as_array_mut() {
-        files.retain(|input| !input["path"].as_str().is_some_and(matches));
-        *files = merge_file_history(files, &other_files);
+        files.retain(|input| input["path"].as_str().is_none_or(|stored| {
+            stored != path && !canonical.as_ref().is_some_and(|target| {
+                Path::new(stored).canonicalize().is_ok_and(|stored| &stored == target)
+            })
+        }));
     }
 }
 
@@ -678,15 +533,14 @@ mod file_history_tests {
     }
 
     #[test]
-    fn aliases_show_once_and_removal_keeps_the_other_file_from_a_legacy_pair() {
+    fn aliases_show_once_and_are_removed_together() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let original = repo.join("assets").join(".").join("app-icon.png");
         let canonical = original.canonicalize().unwrap();
         let other = repo.join("assets").join("app-icon.ico").canonicalize().unwrap();
         assert_ne!(original.as_os_str(), canonical.as_os_str());
         let mut settings = json!({
-            "fileHistory": [{"path": canonical}, {"path": original}],
-            "recentCompares": [{"left": original, "right": other}, {"left": canonical, "right": original}]
+            "fileHistory": [{"path": canonical}, {"path": original}, {"path": other}]
         });
 
         let before = list_file_history(&settings);
@@ -1289,7 +1143,7 @@ async fn native_file_call(app: tauri::AppHandle, window: WebviewWindow, action: 
             "take_open_paths" => Ok(json!(state.open_paths.lock().unwrap().remove(window.label()).unwrap_or_default())),
             "describe" | "paste" => {
                 let paths = if action == "paste" {
-                    match inputs::paste(&state.clipboard_dir)? {
+                    match inputs::paste(&state.clipboard_dir, &state.root.join("cache/comparison-assets/clipboard"))? {
                         inputs::Source::Paths(paths) => paths,
                         inputs::Source::Inline(input) => return Ok(json!([input])),
                     }
@@ -1331,7 +1185,7 @@ async fn native_file_call(app: tauri::AppHandle, window: WebviewWindow, action: 
                 let _guard = state.settings_lock.lock().unwrap();
                 let mut current = get_settings(&state);
                 let patch = payload.as_object().ok_or("Invalid settings update")?;
-                for key in ["restoreTabs","recentCompareLimit","recentCompares","lastImageView","tabs","activeTabId","skippedUpdateVersion"] {
+                for key in ["restoreTabs","recentCompareLimit","lastImageView","tabs","activeTabId","skippedUpdateVersion"] {
                     if let Some(value) = patch.get(key) { current[key] = value.clone(); }
                 }
                 save_settings(&state, current)
@@ -1375,11 +1229,7 @@ fn native_call(
         "open_maintenance" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let folder = exe.parent().ok_or("Unable to locate the app folder.")?;
-            let installer = if folder.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("app")) {
-                folder.parent().unwrap_or(folder).join("Installer.exe")
-            } else {
-                folder.join("Installer.exe")
-            };
+            let installer = folder.join("Installer.exe");
             if installer.is_file() {
                 Command::new(installer).creation_flags_hidden().spawn().map_err(|e| e.to_string())?;
             } else {
@@ -1457,6 +1307,9 @@ async fn start_update_async(
     state: tauri::State<'_, State>,
     expected_version: String,
 ) -> Result<(), String> {
+    if !installed_copy() {
+        return Err("An installed copy is required to update.".into());
+    }
     if !state.jobs.lock().map_err(|e| e.to_string())?.is_empty() {
         return Err("A comparison is still running. The update will be retried later.".into());
     }
@@ -1502,6 +1355,9 @@ async fn schedule_update_on_close_async(
     state: tauri::State<'_, State>,
     expected_version: String,
 ) -> Result<(), String> {
+    if !installed_copy() {
+        return Err("An installed copy is required to update.".into());
+    }
     let manifest = tauri::async_runtime::spawn_blocking(update_manifest)
         .await
         .map_err(|e| e.to_string())??;
@@ -1635,25 +1491,6 @@ fn start_compare(
                         emit(json!({"id": id_for_thread, "kind": "image-ready", "images": images}));
                     }
                 });
-                if result.is_ok() && !flag.load(Ordering::Relaxed)
-                    && request["left"]["path"].is_string()
-                    && request["right"]["path"].is_string()
-                    && request["left"]["temporary"] != true
-                    && request["right"]["temporary"] != true
-                {
-                    let state = window.app_handle().state::<State>();
-                    let _guard = state.settings_lock.lock().unwrap();
-                    let mut settings = get_settings(&state);
-                    let recent = json!({"type":request["type"],"left":request["left"]["path"],"right":request["right"]["path"]});
-                    let limit = settings["recentCompareLimit"].as_u64().unwrap_or(10) as usize;
-                    let mut entries = vec![recent.clone()];
-                    if let Some(previous) = settings["recentCompares"].as_array() {
-                        entries.extend(previous.iter().filter(|v| **v != recent).cloned());
-                    }
-                    entries.truncate(limit);
-                    settings["recentCompares"] = json!(entries);
-                    let _ = save_settings(&state, settings);
-                }
                 let cancelled = flag.load(Ordering::Relaxed);
                 if cancelled || result.is_err() {
                     let _ = fs::remove_dir_all(root.join("cache/comparison-assets").join(&id_for_thread));
@@ -1688,6 +1525,19 @@ fn start_compare(
     Ok(id)
 }
 
+fn clear_comparison_assets(assets: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(assets) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn record_update_error(root: &Path, error: impl std::fmt::Display) {
+    let cache = root.join("cache/updates");
+    let _ = fs::create_dir_all(&cache);
+    let _ = fs::write(cache.join("last-error.txt"), error.to_string());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--update-on-close") {
@@ -1696,14 +1546,12 @@ fn main() {
             .ok_or_else(|| "Missing scheduled update commit.".to_string())
             .and_then(|commit| update_on_close(commit));
         if let Err(error) = result {
-            let _ = fs::create_dir_all(data_root().join("cache/updates"));
-            let _ = fs::write(data_root().join("cache/updates/last-error.txt"), error);
+            record_update_error(&data_root(), error);
         }
         return;
     }
     let root = data_root();
     let _ = ensure_settings(&root);
-    let _ = fs::create_dir_all(root.join("cache/comparison-assets"));
     let asset_root = root.join("cache/comparison-assets");
     tauri::Builder::default()
         .register_uri_scheme_protocol("ndc-asset", move |_context, request| {
@@ -1774,6 +1622,12 @@ fn main() {
             scheduled_update: Mutex::new(None),
             update_download: Arc::new(Mutex::new(None)),
         })
+        .setup(|app| {
+            let assets = app.state::<State>().root.join("cache/comparison-assets");
+            clear_comparison_assets(&assets)?;
+            fs::create_dir_all(&assets)?;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             native_call,
             native_file_call,
@@ -1809,11 +1663,11 @@ fn main() {
             if !remaining {
                 state.clipboard_dir.lock().unwrap().take();
                 if let Some(commit) = state.scheduled_update.lock().unwrap().take() {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = Command::new(exe)
-                            .args(["--update-on-close", &commit])
-                            .creation_flags_hidden()
-                            .spawn();
+                    let launch = std::env::current_exe().and_then(|exe| {
+                        Command::new(exe).args(["--update-on-close", &commit]).creation_flags_hidden().spawn()
+                    });
+                    if let Err(error) = launch {
+                        record_update_error(&state.root, format!("Could not start the scheduled update: {error}"));
                     }
                 }
             }
@@ -1831,6 +1685,14 @@ fn main() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("Unable to start Norways Diff Checker");
+        .build(tauri::generate_context!())
+        .expect("Unable to start Norways Diff Checker")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                let state = app.state::<State>();
+                if let Err(error) = clear_comparison_assets(&state.root.join("cache/comparison-assets")) {
+                    eprintln!("Unable to clear comparison images: {error}");
+                }
+            }
+        });
 }
