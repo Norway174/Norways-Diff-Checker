@@ -1384,8 +1384,8 @@ function App() {
   const checkingUpdate = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsQuery, setSettingsQuery] = useState('');
-  const [prefs, setPrefs] = useState<Preferences>({ restoreTabs: true, recentCompareLimit: 10, recentCompares: [] });
-  const prefsRef = useRef<Preferences>({ restoreTabs: true, recentCompareLimit: 10, recentCompares: [] });
+  const [prefs, setPrefs] = useState<Preferences>({ restoreTabs: false, recentCompareLimit: 10, recentCompares: [] });
+  const prefsRef = useRef(prefs);
   const [contextMenuInstalled, setContextMenuInstalled] = useState<boolean | null>(null);
   const [contextMenuBusy, setContextMenuBusy] = useState(false);
   const [appDataPath, setAppDataPath] = useState('');

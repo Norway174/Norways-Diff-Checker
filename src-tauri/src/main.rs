@@ -446,7 +446,7 @@ fn settings_path(state: &State) -> PathBuf {
 }
 fn clean_settings(raw: Value) -> Value {
     let mut value = json!({
-        "restoreTabs": raw.get("restoreTabs").and_then(Value::as_bool).unwrap_or(true),
+        "restoreTabs": raw.get("restoreTabs").and_then(Value::as_bool).unwrap_or(false),
         "recentCompareLimit": raw.get("recentCompareLimit").and_then(Value::as_u64).unwrap_or(10).min(50),
         "recentCompares": raw.get("recentCompares").and_then(Value::as_array).cloned().unwrap_or_default(),
         "fileHistory": raw.get("fileHistory").and_then(Value::as_array).map(|items| items.iter().take(100).cloned().collect::<Vec<_>>()).unwrap_or_default(),
@@ -476,6 +476,17 @@ fn clean_settings(raw: Value) -> Value {
     }
     value
 }
+
+#[test]
+fn restoring_tabs_defaults_to_off_and_respects_saved_preferences() {
+    assert_eq!(clean_settings(Value::Null)["restoreTabs"], false);
+    assert_eq!(clean_settings(json!({}))["restoreTabs"], false);
+    for enabled in [true, false] {
+        let saved = clean_settings(json!({"restoreTabs": enabled}));
+        assert_eq!(saved["restoreTabs"], enabled);
+    }
+}
+
 fn get_settings(state: &State) -> Value {
     let path = settings_path(state);
     for candidate in [path.clone(), path.with_extension("json.bak")] {
